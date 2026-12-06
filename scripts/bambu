@@ -855,6 +855,19 @@ def _speed_now(conf):
     return _num(p.get("spd_lvl"), 0)
 
 
+def _speed_log(key, base, sent, actual):
+    """Append one diagnosis line per speed attempt (base/sent/actual) so a
+    rejected command can be inspected after the fact without re-sending."""
+    try:
+        d = os.path.join(os.path.expanduser("~"), ".cache", "panel-kit")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "bambu-speed.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s base=%s sent=%s actual=%s\n"
+                    % (time.strftime("%H:%M:%S"), key, base, sent, actual))
+    except OSError:
+        pass
+
+
 def cmd_speed(argv):
     """打印速度档。`up` / `down` / 直接给 1–4。
 
@@ -915,9 +928,17 @@ def cmd_speed(argv):
                                      "param": str(lvl), "sequence_id": "1"}}):
             box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
             continue
+        # 回读确认：print_speed 生效与否只能靠报表。读一次真实 spd_lvl，
+        # 不一致就如实回执"未生效"并落诊断日志（基数/发送/回读），
+        # 便于定位打印机拒收（如"MQTT 命令校验失败"）。
+        actual = _speed_now(conf)
+        _speed_log(key, now, lvl, actual)
         box.setdefault(key, {})["spd"] = lvl
         box[key]["spd_t"] = SPEED[lvl]
-        box[key]["msg"] = _t("已调") + " %s%s" % (NAME[key], _t(SPEED[lvl]))
+        if actual is not None and actual != lvl:
+            box[key]["msg"] = "%s未生效(%s)" % (NAME[key], _t(SPEED[lvl]))
+        else:
+            box[key]["msg"] = _t("已调") + " %s%s" % (NAME[key], _t(SPEED[lvl]))
         pend.setdefault(key, {})["spd_t"] = [SPEED[lvl], time.time()]
         pend[key]["spd"] = [lvl, time.time()]
     _save_cache(box, pend)

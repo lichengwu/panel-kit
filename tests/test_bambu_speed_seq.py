@@ -56,6 +56,8 @@ class TestSpeedSequenceId(unittest.TestCase):
         self.mod._conf = lambda: {"p2s": {"host": "h", "serial": "s", "code": "c"}}
         self.mod._load_cache = lambda: ({"p2s": {"ok": 1, "spd": 2, "spd_t": "标准", "st": "打印中"}}, {})
         self.mod._save_cache = lambda box, pend: None
+        self.mod._speed_now = lambda conf: 3
+        self.mod._speed_log = lambda *a: None
         self.emitted = []
         self.mod._emit = lambda obj: self.emitted.append(obj)
 
@@ -76,6 +78,13 @@ class TestSpeedSequenceId(unittest.TestCase):
         box = self.emitted[-1]
         # report spd_lvl=2 (标准) -> up -> 3 (运动)
         self.assertEqual(box["p2s"]["spd"], 3)
+
+    def test_rejected_speed_reports_not_effective(self):
+        # printer read-back still 2 after we sent 3 => rejected; honest receipt
+        self.mod._speed_now = lambda conf: 2
+        self.mod.cmd_speed(["p2s", "up"])
+        box = self.emitted[-1]
+        self.assertIn("未生效", box["p2s"]["msg"])
 
 
 if __name__ == "__main__":
