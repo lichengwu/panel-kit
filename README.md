@@ -21,16 +21,16 @@ Scenes · layouts · themes · interactions — in Python. Build, validate, depl
 
 <table>
   <tr>
-    <td><a href="docs/gallery/home.png"><img src="docs/gallery/thumb-home.png" width="160"><br><sub>HOME</sub></a></td>
-    <td><a href="docs/gallery/net.png"><img src="docs/gallery/thumb-net.png" width="160"><br><sub>NET</sub></a></td>
-    <td><a href="docs/gallery/pve.png"><img src="docs/gallery/thumb-pve.png" width="160"><br><sub>PVE</sub></a></td>
-    <td><a href="docs/gallery/ha.png"><img src="docs/gallery/thumb-ha.png" width="160"><br><sub>HA</sub></a></td>
+    <td><a href="docs/gallery/home.png"><img src="docs/gallery/thumb-home.png" width="200"><br><sub>HOME</sub></a></td>
+    <td><a href="docs/gallery/net.png"><img src="docs/gallery/thumb-net.png" width="200"><br><sub>NET</sub></a></td>
+    <td><a href="docs/gallery/pve.png"><img src="docs/gallery/thumb-pve.png" width="200"><br><sub>PVE</sub></a></td>
+    <td><a href="docs/gallery/ha.png"><img src="docs/gallery/thumb-ha.png" width="200"><br><sub>HA</sub></a></td>
   </tr>
   <tr>
-    <td><a href="docs/gallery/host.png"><img src="docs/gallery/thumb-host.png" width="160"><br><sub>HOST</sub></a></td>
-    <td><a href="docs/gallery/nas.png"><img src="docs/gallery/thumb-nas.png" width="160"><br><sub>NAS</sub></a></td>
-    <td><a href="docs/gallery/bambu.png"><img src="docs/gallery/thumb-bambu.png" width="160"><br><sub>BAMBU</sub></a></td>
-    <td><a href="docs/gallery/settings.png"><img src="docs/gallery/thumb-settings.png" width="160"><br><sub>SETTINGS</sub></a></td>
+    <td><a href="docs/gallery/host.png"><img src="docs/gallery/thumb-host.png" width="200"><br><sub>HOST</sub></a></td>
+    <td><a href="docs/gallery/nas.png"><img src="docs/gallery/thumb-nas.png" width="200"><br><sub>NAS</sub></a></td>
+    <td><a href="docs/gallery/bambu.png"><img src="docs/gallery/thumb-bambu.png" width="200"><br><sub>BAMBU</sub></a></td>
+    <td><a href="docs/gallery/settings.png"><img src="docs/gallery/thumb-settings.png" width="200"><br><sub>SETTINGS</sub></a></td>
   </tr>
 </table>
 
@@ -106,6 +106,17 @@ is fine; anywhere else, block inbound port 8000. Details, verified exposure and
 mitigations: [docs/SECURITY.md](docs/SECURITY.md). `panel doctor` warns when
 the port is open.
 
+## Interaction design
+
+Four knobs, one mental model: **K1** acts on the current page, **K2** refreshes it,
+**K3** selects within the current layer, **K4** always goes up one layer — its landing
+spot is always an overview, never a relative page jump. Scene pages give all ten cells
+to content; going HOME is uniformly a K4 press. Destructive actions (printer pause)
+need a second press within 60 s.
+
+The full contract — key assignments, HUD wording, feedback timing, and the reasoning
+behind each choice — is in [docs/交互契约-v9.md](docs/交互契约-v9.md) (Chinese).
+
 ## Architecture
 
 ```
@@ -117,6 +128,18 @@ router/          router-side CGI (ucode) for edge aggregation
 
 Config lives outside the repo: `~/.panel-kit/` (topology + secrets).
 Scenes degrade gracefully when unconfigured — no Bambu printer? That scene shows "not configured", not an error.
+
+## Documentation
+
+**Status: 0.1.0** — usable today; pre-1.0, so the panel schema and CLI may change
+between minor versions. Start here:
+
+- [docs/README.md](docs/README.md) — index of every design & review document
+- [docs/SECURITY.md](docs/SECURITY.md) — threat model and network boundaries
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — symptom → cause → the fix
+- [docs/交互契约-v9.md](docs/交互契约-v9.md) — interaction contract (Chinese)
+- [docs/框架-面板即代码.md](docs/框架-面板即代码.md) — framework deep-dive (Chinese)
+- [CHANGELOG.md](CHANGELOG.md) · [IDEAS.md](IDEAS.md) (roadmap) · [SUPPORT.md](SUPPORT.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## Contributing
 

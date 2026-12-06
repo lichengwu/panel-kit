@@ -128,7 +128,7 @@ def main():
                            capture_output=True, text=True, env=env)
         ok = os.path.exists(out)
         print(("✓" if ok else "✗"), name, (r.stderr[-120:] if not ok else ""))
-    # Thumbnails: nearest-neighbour downscale, re-encoded with the standard
+    # Thumbnails: box-average downscale, re-encoded with the standard
     # library only. sips was dropped because it wrote an EXIF block into every
     # file; repo images should carry no metadata.
     import importlib.util as _il

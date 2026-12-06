@@ -89,15 +89,24 @@ def make_thumb(src, dst, height=300):
         rgba = buf
     th = int(height)
     tw = max(1, round(w * th / h))
+    # Box-average (area) downscale, NOT nearest-neighbour: averaging the source
+    # rectangle each output pixel covers keeps small text legible instead of
+    # aliasing it. Nearest-neighbour was the cause of the blurry README thumbs.
     out = bytearray(tw * th * 4)
-    for y in range(th):
-        sy = min(h - 1, y * h // th)
-        row = sy * w
-        for x in range(tw):
-            sx = min(w - 1, x * w // tw)
-            si = (row + sx) * 4
+    xs = [(x * w // tw, max(x * w // tw + 1, (x + 1) * w // tw)) for x in range(tw)]
+    ys = [(y * h // th, max(y * h // th + 1, (y + 1) * h // th)) for y in range(th)]
+    for y, (y0, y1) in enumerate(ys):
+        for x, (x0, x1) in enumerate(xs):
+            r = g = b = a = n = 0
+            for sy in range(y0, y1):
+                base = sy * w * 4
+                for sx in range(x0, x1):
+                    i = base + sx * 4
+                    r += rgba[i]; g += rgba[i + 1]; b += rgba[i + 2]; a += rgba[i + 3]
+                    n += 1
             di = (y * tw + x) * 4
-            out[di:di + 4] = rgba[si:si + 4]
+            out[di] = r // n; out[di + 1] = g // n
+            out[di + 2] = b // n; out[di + 3] = a // n
     write_png(dst, tw, th, bytes(out))
     return tw, th
 

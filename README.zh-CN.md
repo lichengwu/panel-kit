@@ -21,16 +21,16 @@
 
 <table>
   <tr>
-    <td><a href="docs/gallery/home.png"><img src="docs/gallery/thumb-home.png" width="160"><br><sub>HOME</sub></a></td>
-    <td><a href="docs/gallery/net.png"><img src="docs/gallery/thumb-net.png" width="160"><br><sub>NET</sub></a></td>
-    <td><a href="docs/gallery/pve.png"><img src="docs/gallery/thumb-pve.png" width="160"><br><sub>PVE</sub></a></td>
-    <td><a href="docs/gallery/ha.png"><img src="docs/gallery/thumb-ha.png" width="160"><br><sub>HA</sub></a></td>
+    <td><a href="docs/gallery/home.png"><img src="docs/gallery/thumb-home.png" width="200"><br><sub>HOME</sub></a></td>
+    <td><a href="docs/gallery/net.png"><img src="docs/gallery/thumb-net.png" width="200"><br><sub>NET</sub></a></td>
+    <td><a href="docs/gallery/pve.png"><img src="docs/gallery/thumb-pve.png" width="200"><br><sub>PVE</sub></a></td>
+    <td><a href="docs/gallery/ha.png"><img src="docs/gallery/thumb-ha.png" width="200"><br><sub>HA</sub></a></td>
   </tr>
   <tr>
-    <td><a href="docs/gallery/host.png"><img src="docs/gallery/thumb-host.png" width="160"><br><sub>HOST</sub></a></td>
-    <td><a href="docs/gallery/nas.png"><img src="docs/gallery/thumb-nas.png" width="160"><br><sub>NAS</sub></a></td>
-    <td><a href="docs/gallery/bambu.png"><img src="docs/gallery/thumb-bambu.png" width="160"><br><sub>BAMBU</sub></a></td>
-    <td><a href="docs/gallery/settings.png"><img src="docs/gallery/thumb-settings.png" width="160"><br><sub>SETTINGS</sub></a></td>
+    <td><a href="docs/gallery/host.png"><img src="docs/gallery/thumb-host.png" width="200"><br><sub>HOST</sub></a></td>
+    <td><a href="docs/gallery/nas.png"><img src="docs/gallery/thumb-nas.png" width="200"><br><sub>NAS</sub></a></td>
+    <td><a href="docs/gallery/bambu.png"><img src="docs/gallery/thumb-bambu.png" width="200"><br><sub>BAMBU</sub></a></td>
+    <td><a href="docs/gallery/settings.png"><img src="docs/gallery/thumb-settings.png" width="200"><br><sub>SETTINGS</sub></a></td>
   </tr>
 </table>
 
@@ -78,11 +78,31 @@ HOST 需要 `~/.local/bin/macstat`（软链到 `scripts/macstat`）。
 在可信的家庭网络里没问题；其他环境请封掉 8000 端口的入站。详情、实测的
 暴露面和缓解办法见 [docs/SECURITY.md](docs/SECURITY.md)。端口开放时，`panel doctor` 会告警。
 
+## 交互设计
+
+四颗旋钮一套心智模型：**K1** 作用于当前页、**K2** 刷新本场景、**K3** 在本层内选、
+**K4** 永远向上一层——落点总是一个总览，不做相对跳页。场景页十格全给内容，
+回 HOME 统一靠 K4 按下；危险动作（打印机暂停）需 60 秒内二次确认。
+
+完整契约——键位分工、条屏措辞、反馈时序、以及每条选择背后的理由——见
+[docs/交互契约-v9.md](docs/交互契约-v9.md)。
+
 ## 设计资产
 
 - `docs/交互契约-v9.md`：K1–K4 分工、两道确认、离线不伪装
 - `docs/框架-面板即代码.md`：3400 行决策史，每个坑有"为什么"
 - `IDEAS.md`：想看到别人做什么（二次开发选题库）
+
+## 文档导航
+
+**状态：0.1.0** —— 现在可用；1.0 之前面板 schema 与 CLI 可能在小版本间变化。入口：
+
+- [docs/README.md](docs/README.md) —— 全部设计与评审文档索引
+- [docs/SECURITY.md](docs/SECURITY.md) —— 威胁模型与网络边界
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) —— 症状→原因→一条命令定位
+- [docs/交互契约-v9.md](docs/交互契约-v9.md) —— 交互契约
+- [docs/框架-面板即代码.md](docs/框架-面板即代码.md) —— 框架深度解析
+- [CHANGELOG.md](CHANGELOG.md) · [IDEAS.md](IDEAS.md)（路线图）· [SUPPORT.md](SUPPORT.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## 许可
 
