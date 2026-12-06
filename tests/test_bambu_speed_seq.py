@@ -72,8 +72,9 @@ class TestSpeedSequenceId(unittest.TestCase):
         self.assertEqual(len(self.sent), 1, f"expected a single request, got {len(self.sent)}")
         body = json.loads(self.sent[0][1])
         self.assertEqual(body["print"]["command"], "print_speed")
-        self.assertEqual(body["print"]["param"], 3)
-        self.assertIn("sequence_id", body["print"])
+        # match official SDK exactly: param string, NO sequence_id
+        self.assertEqual(body["print"]["param"], "3")
+        self.assertNotIn("sequence_id", body["print"])
 
     def test_speed_level_advances_from_report(self):
         self.mod.cmd_speed(["p2s", "up"])

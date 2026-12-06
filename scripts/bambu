@@ -947,12 +947,13 @@ def cmd_speed(argv):
             now = _num(cur.get("spd"), 0) or 2
         lvl = want if want else ((now % 4 + 1) if arg == "up"
                                  else ((now - 2) % 4 + 1))
-        # 与 light/pause 同一条写路径：_send_only = 新连接、单条请求。
-        # param 用**整数** 1–4：固件对 print_speed 的 param 有类型混淆
-        # （字符串会被判“MQTT 命令校验失败”/忽略），数字才是被接受的形式。
+        # 与官方 SDK（bambulabs_api set_print_speed_lvl）报文完全一致：
+        # {"print":{"command":"print_speed","param":"<1-4>"}}，param 字符串、
+        # **不带 sequence_id**（print_speed 的 schema 不接受它，带了会
+        # 报“MQTT 命令校验失败”；pause/light 的 schema 才允许 sequence_id）。
         if not _send_only(conf, key,
                           {"print": {"command": "print_speed",
-                                     "param": lvl, "sequence_id": "1"}}):
+                                     "param": str(lvl)}}):
             box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
             continue
         _speed_mark(key)
