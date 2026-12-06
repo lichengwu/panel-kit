@@ -1,0 +1,28 @@
+{
+	"$schema": "../assets/manifest.schema.json",
+	"type": "surface",
+	"id": "n4-virtual",
+	"name": "N4 Virtual Bench",
+	"shortname": "n4-virtual",
+	"description": "Virtual N4 panel: web page + keyboard, keys and knobs go through the surface layer",
+	"version": "0.1.0",
+	"license": "MIT",
+	"repository": "https://github.com/lichengwu/panel-kit",
+	"bugs": "https://github.com/lichengwu/panel-kit",
+	"maintainers": [],
+	"runtime": {
+		"type": "node22",
+		"apiVersion": "1.1.3",
+		"entrypoint": "../main.js",
+		"api": "nodejs-ipc"
+	},
+	"keywords": [
+		"virtual",
+		"test",
+		"keyboard"
+	],
+	"products": [
+		"N4 Virtual Bench"
+	],
+	"usbIds": []
+}

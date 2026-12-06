@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""nasact —— NAS 页两颗键的后端：体检 / 起一次 btrfs 校验。
+
+    python3 scripts/nasact check     四块盘的 SMART + 阵列 + 缓存 + 上次校验
+    python3 scripts/nasact scrub     起一次 btrfs scrub（后台，不阻塞）
+
+输出一行 JSON，字段按 `panel/core/feed.py` 那份约定：
+
+    ok   "1" 成 / "0" 败 / "2" 发出去了但结果不归这块屏管
+    msg  第一行小字（"4 盘 PASSED" / "1 盘告警"）
+    big  大数值（"0 坏道"）
+    ts   "11-12 09:12"
+
+和 `scripts/act.py` 为什么是两个文件
+----------------------------------
+`act.py` 是**Mac 本机**的动作（测速、PVE、清理），它的任务是驱动本机的
+脚本；`nasact` 只有两件事，且都要 SSH 出去。合成一个文件会让 `act.py` 里
+多一层"这台机器之外的世界"，而那边的每一行现在都只讲本机。宁可多一个
+一百多行的小文件。
+
+为什么体检要看 SMART 而不只看阵列
+--------------------------------
+阵列状态是**已经发生的结果**：等 `[UUUU]` 变成 `[U_UU]`，坏盘早就不在了。
+真正提前的信号是 SMART 里那两个计数——
+
+    Reallocated_Sector_Ct(5)      已经重映射的坏道，涨了就是盘在退
+    Current_Pending_Sector(197)   读不出来、还没决定要不要重映射，最危险
+
+它们从 0 变 1 的那一刻是这块盘一生里最值得被看见的时刻，而那之前 DSM 的
+Storage Manager 只会一直显示"良好"。这四块盘 2026-11-12 实测都还是 0，
+但通电已经 38240 小时（4.4 年）。
+
+`-n standby` 是必须的：盘在休眠时 smartctl 立刻返回、**不唤醒**。四块盘
+每 30 秒被叫醒一次比读到多少坏道都更伤盘。
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+
+import time
+
+# 运行期脚本的模块加载器全仓只有一份（见 scripts/_bootstrap.py 头注）。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _bootstrap  # noqa: E402
+
+
+_t = _bootstrap.load_i18n().t
+
+
+def _tr_walk(obj):
+    if isinstance(obj, dict):
+        return {k: _tr_walk(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_tr_walk(v) for v in obj]
+    if isinstance(obj, str):
+        whole = _t(obj)
+        if whole != obj:
+            return whole
+        import re as _re
+        return _re.sub(r"[\u4e00-\u9fff]+", lambda m: _t(m.group(0)), obj)
+    return obj
+
+
+_site = _bootstrap.load_site()
+HOST = _site.get("nas.ssh", "")
+PORT = 8192
+TIMEOUT = 15
+DISKS = ("sda", "sdb", "sdc", "sdd")
+
+#: 体检脚本。每个字段单独一行 `键 值`，解析在下面——不在这里拼 JSON，
+#: 因为 SMART 的 RAW_VALUE 里偶尔带空格和括号。
+CHECK = r"""
+PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
+
+for d in %s; do
+  out=$(/usr/bin/smartctl -n standby -H -A -d sat /dev/$d 2>/dev/null)
+  if [ -z "$out" ]; then echo "disk $d sleep - - - - -"; continue; fi
+  health=$(printf '%%s\n' "$out" | awk '/overall-health/{print $NF}')
+  printf '%%s\n' "$out" | awk -v d="$d" -v h="$health" '
+    /^  5 /{r=$10} /^197 /{p=$10} /^198 /{o=$10} /^199 /{c=$10} /^194 /{t=$10}
+    END{printf "disk %%s %%s %%s %%s %%s %%s\n", d, (h==""?"-":h), r+0, p+0, o+0, t+0}
+  '
+done
+
+awk '/^md2 /{print "pool", $4}' /proc/mdstat
+awk '/^md2 /{getline; print "poolflags", $0}' /proc/mdstat \
+  | grep -o '\[[U_]*\]' | head -1 | sed 's/^/cache_ignore /'
+btrfs scrub status /volume1 2>/dev/null \
+  | grep -E 'started at|errors' | head -2
+"""
+
+
+def ssh(script: str) -> str:
+    try:
+        out = subprocess.run(
+            ["ssh", "-p", str(PORT), "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=accept-new",
+             "-o", "ConnectTimeout=4", "-o", "LogLevel=ERROR",
+             HOST, "bash -s"],
+            input=script.encode(), capture_output=True, timeout=TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    return out.stdout.decode("utf-8", "replace") if out.returncode == 0 else ""
+
+
+def ts() -> str:
+    return time.strftime("%m-%d %H:%M")
+
+
+def emit(ok: str, msg: str, big: str) -> int:
+    print(json.dumps(_tr_walk({"ok": ok, "msg": msg, "big": big, "ts": ts()}),
+                     ensure_ascii=False))
+    return 0
+
+
+# ----------------------------------------------------------------------
+# check
+# ----------------------------------------------------------------------
+
+def check() -> int:
+    raw = ssh(CHECK % " ".join(DISKS))
+    if not raw.strip():
+        return emit("0", "NAS 连不上", "—")
+
+    asleep, passed, bad_total, worst = 0, 0, 0, []
+    for line in raw.splitlines():
+        p = line.split()
+        if len(p) < 7 or p[0] != "disk":
+            continue
+        name, health = p[1], p[2]
+        if health == "sleep":
+            asleep += 1
+            continue
+        if health.upper().startswith("PASSED"):
+            passed += 1
+        try:
+            realloc, pending, offline, temp = (int(x) for x in p[3:7])
+        except ValueError:
+            continue
+        # 重映射 + 待定 + 离线不可修，三个都算"这块盘在退"。UDMA_CRC(199)
+        # 不进这个和：它涨说明**线或背板**有问题，不是盘面，混进来会让人
+        # 换错东西。
+        bad = realloc + pending + offline
+        bad_total += bad
+        if bad or not health.upper().startswith("PASSED"):
+            worst.append("%s %d" % (name, bad))
+
+    total = passed + asleep
+    if total == 0:
+        return emit("0", "读不到 SMART", "—")
+
+    if worst:
+        return emit("0", "%d 盘 %s" % (len(worst), "告警"),
+                    "%d 坏道" % bad_total)
+    if asleep:
+        return emit("1", "%d 盘 PASSED · %d 休眠" % (passed, asleep), "0 坏道")
+    return emit("1", "%d 盘 PASSED" % passed, "0 坏道")
+
+
+# ----------------------------------------------------------------------
+# scrub
+# ----------------------------------------------------------------------
+
+def scrub() -> int:
+    # `-d` = detached：立刻返回，真正的扫描交给 btrfs 的后台线程。不 detached
+    # 的话这个 exec 会挂 4.5 小时，而 Companion 的 exec 上限是 20 秒。
+    raw = ssh("PATH=/usr/sbin:/usr/bin:/sbin:/bin; "
+              "btrfs scrub start -d /volume1 2>&1 | head -3")
+    if not raw.strip():
+        return emit("0", "NAS 连不上", "—")
+    low = raw.lower()
+    if "already" in low or "in progress" in low or "running" in low:
+        # 已经在跑不是失败：`ok=2` 的语义正是"发出去了，后续不归这块屏管"。
+        return emit("2", "已经在跑", "校验中")
+    if "scrub started" in low or "scrub device" in low:
+        return emit("2", "已启动", "后台跑")
+    return emit("0", "起不来", "—")
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "check":
+        return check()
+    if cmd == "scrub":
+        return scrub()
+    print(json.dumps(_tr_walk({"ok": "0", "msg": "参数不认识", "big": "—", "ts": ts()}),
+                     ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

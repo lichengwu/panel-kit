@@ -1,0 +1,10 @@
+{
+	"superuser": {
+		"description": "Panel-kit read access role (ubus reads only; no write grants)",
+		"read": {
+			"ubus": { "*": [ "*" ] },
+			"uci": [ "*" ],
+			"file": { "*": [ "read" ] }
+		}
+	}
+}

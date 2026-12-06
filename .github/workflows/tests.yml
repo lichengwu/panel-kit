@@ -1,0 +1,21 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Offline tests (zero deps)
+        run: python -m unittest discover -s tests
+      - name: Build + validate
+        run: python -m panel build
+      - name: i18n completeness (en build)
+        run: PANEL_KIT_LANG=en python -m panel build
+      - name: Privacy hygiene
+        run: python -m unittest tests.test_secret_hygiene

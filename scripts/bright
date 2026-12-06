@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""bright —— 面板亮度的自动决策器。算出"此刻自动模式应该多亮"，然后写变量。
+
+它不碰硬件
+----------
+背光只能由 Companion 的 `set_brightness` 动作发（驱动 `mirabox-stream-dock`
+的私有 HID 指令）。所以这个脚本的产出是**变量**，由 `trigger:bri-poll`
+每 60 秒读一遍并应用：
+
+    scripts/bright  →  ui_bri_auto_pct / ui_night / ui_lux
+    trigger:bri-poll →  set_brightness(模式分流后的结果)
+
+分开的理由：算法要好调试（`./scripts/bright --dry` 就能看当前会算成多少），
+而 Companion 的表达式引擎不适合写对数和平滑。逻辑在脚本里只有一份。
+
+数据从哪来
+----------
+面板所在房间的光照传感器（site.json ha.lux_main）。
+为什么是"所在房间"：**面板就摆在它所在的房间**，屏幕该匹配的是它所在位置的环境光，
+不是全屋平均、也不是室外。拿阳台/室外反推室内会在拉窗帘时错得离谱。
+
+室外那个（site.json ha.lux_backup，没写房间名、白天能到 3000+ lx）
+用于**兜底**：主传感器掉了就退到它，再不行保持上一次的值。
+
+凭据：从 Companion 自己的库里读 `conn-ha` 的 access_token（只读）。
+零新增凭据——和 `nasstat` 用已有 SSH key 是同一个原则。
+
+为什么用 curl 而不是 urllib：这台机器上 Python 直连内网会被 macOS 的
+本地网络权限挡掉（`Errno 65`），只有 curl 这条通道稳。见 docs 里的记录。
+
+曲线
+----
+人眼对亮度的感知是对数的，所以背光百分比取 `log10(lux)`：
+
+    lux     1  → 28%     全黑房间（只开了这块屏）
+    lux   100  → 64%     室内开灯
+    lux   320  → 73%     白天室内（实测 2026-11-15 上午）
+    lux  1000  → 82%     窗边
+    lux 10000  → 100%    阳光直射，封顶
+
+斜率 18 和截距 28 是手调的：25 以下夜间太刺眼，而 1000 lx 就撞顶会让
+"晴朗上午"和"正午"看起来一样。每档 5% 的粒度下，这条件曲线给出的
+相邻差基本是 2–3 档，肉眼平顺。
+
+平滑
+----
+开灯、拉窗帘会让 lux 一秒内跳 5 倍。直接跟会让屏幕闪一下，所以：
+
+* 差 ≤ 3%：不动（避免传感器噪声导致每 60 秒改一次）
+* 否则按 55% 逼近：从 30% 到 75% 大约 3 个周期（3 分钟）到位
+
+上一次的值从 `ui_bri_auto_pct` 读——状态放在变量里而不是脚本里，
+所以脚本可以随便重启，行为连续。
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+# 运行期脚本的模块加载器全仓只有一份（见 scripts/_bootstrap.py 头注）。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _bootstrap  # noqa: E402
+
+API = "http://127.0.0.1:8000"
+DB = os.path.expanduser("~/Library/Application Support/companion/v5.1/db.sqlite")
+
+
+_site = _bootstrap.load_site()
+
+#: 主控：面板所在房间。兜底：那个没写房间名的室外级光照。
+SENSOR_MAIN = _site.get("ha.lux_main", "")
+SENSOR_BACKUP = _site.get("ha.lux_backup", "")
+HA = _site.get("ha.base", "")
+
+#: 夜间窗口：左闭右开。用户要的是"24 点到 7 点"。
+NIGHT_FROM, NIGHT_TO = 0, 7
+
+#: 曲线的截距 / 斜率 / 下限 / 上限。
+PCT_BASE, PCT_SLOPE = 28.0, 18.0
+PCT_LO, PCT_HI = 20, 100
+
+#: 平滑参数：小于 DEADBAND 的差当作噪声，否则按 ALPHA 逼近。
+DEADBAND = 3
+ALPHA = 0.55
+
+VAR_PCT = "ui_bri_auto_pct"
+VAR_NIGHT = "ui_night"
+VAR_LUX = "ui_lux"
+
+
+def ha_token() -> str:
+    """从 Companion 库里取 HA 的长期令牌。只读，不改任何东西。"""
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
+    try:
+        row = con.execute(
+            "select value from instances where id='conn-ha'").fetchone()
+    finally:
+        con.close()
+    if not row:
+        return ""
+    return ((json.loads(row[0]).get("secrets") or {}).get("access_token") or "")
+
+
+def get_json(url: str, token: str = "") -> dict:
+    """curl 取 JSON。**必须 --noproxy**：环境里的代理会把内网请求打回 502。"""
+    cmd = ["curl", "-s", "--noproxy", "*", "-m", "4"]
+    if token:
+        cmd += ["-H", "Authorization: Bearer " + token]
+    cmd.append(url)
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    try:
+        return json.loads(out)
+    except Exception:
+        return {}
+
+
+def lux_of(entity: str, token: str):
+    """读一个光照实体的数值。不可用 / 非数字返回 None。"""
+    d = get_json("%s/api/states/%s" % (HA, entity), token)
+    try:
+        v = float(d.get("state"))
+    except (TypeError, ValueError):
+        return None
+    return v
+
+
+def read_var(name: str):
+    """读一个自定义变量。注意返回形状取决于值类型：
+
+    数字 → 裸值（`14`）；字符串 → `{"value": "318"}`。所以两种都得认。
+    """
+    d = get_json("%s/api/custom-variable/%s/value" % (API, name))
+    if isinstance(d, dict):
+        return d.get("value")
+    return d
+
+
+def write_var(name: str, value) -> bool:
+    """写自定义变量。**必须 POST JSON**。
+
+    2026-11-15 实测：这版 Companion 的 `GET ?value=` 是只读的——它会
+    把当前值回显给你，看起来像成功了，实际一个字没写。之前记的
+    "GET 能写"是旧版本的行为。
+
+    `{"value": 318}` 存成数字，`{"value": "318"}` 存成字符串。背光要参与
+    乘法，所以一律传数字；存成字符串的话 `$(custom:ui_bri_auto_pct)` 在
+    表达式里当不了数字用。
+
+    ⚠️ 2026-11-15 实测：**请求体必须是裸值，不能包 `{"value": …}`**。
+    包起来会被当成一个对象存进去，屏上直接显示 `[object Object]`——
+    第一次就是这样，三行条屏全是 `[object Object]lx`。
+    """
+    body = value if isinstance(value, str) else str(value)
+    out = subprocess.run(
+        ["curl", "-s", "--noproxy", "*", "-m", "3", "-X", "POST",
+         "-H", "Content-Type: application/json", "-d", body,
+         "%s/api/custom-variable/%s/value" % (API, name)],
+        capture_output=True, text=True).stdout
+    return out.strip().lower().startswith("ok")
+
+
+def curve(lux: float) -> float:
+    """lux → 背光百分比。对数刻度，见模块文档里的那张表。"""
+    x = math.log10(max(lux, 1.0))
+    return max(PCT_LO, min(PCT_HI, PCT_BASE + PCT_SLOPE * x))
+
+
+def smooth(last, target: float) -> int:
+    if last is None:
+        return int(round(target))
+    try:
+        prev = float(last)
+    except (TypeError, ValueError):
+        return int(round(target))
+    if abs(target - prev) <= DEADBAND:
+        return int(round(prev))
+    return int(round(prev + (target - prev) * ALPHA))
+
+
+def decide(now=None):
+    """返回 `(pct, night, lux, source)`。lux 为 None 表示两个传感器都没读到。"""
+    now = now or time.localtime()
+    night = 1 if NIGHT_FROM <= now.tm_hour < NIGHT_TO else 0
+    token = ha_token()
+    lux = lux_of(SENSOR_MAIN, token)
+    source = "main"
+    if lux is None:
+        lux = lux_of(SENSOR_BACKUP, token)
+        source = "室外"
+    if lux is None:
+        return None, night, None, "无"
+    return smooth(read_var(VAR_PCT), curve(lux)), night, int(round(lux)), source
+
+
+def main() -> int:
+    dry = "--dry" in sys.argv
+    pct, night, lux, source = decide()
+
+    if lux is None:
+        # 两个传感器都读不到：**什么都不写**。写一个默认值会让屏幕在
+        # 传感器掉线的瞬间突然跳到 60%，而"保持现状"是最不打扰的失败方式。
+        print("WARN 光照读取失败（主/备都不可用），保持上次亮度", file=sys.stderr)
+        return 1
+
+    if dry:
+        print("lux=%d (%s) night=%d → %d%%" % (lux, source, night, pct))
+        return 0
+
+    write_var(VAR_LUX, lux)
+    write_var(VAR_NIGHT, night)
+    write_var(VAR_PCT, pct)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

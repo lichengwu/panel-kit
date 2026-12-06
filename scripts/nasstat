@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""nasstat —— 群晖 NAS 的只读采集器，一行 JSON 打给 Companion。
+
+为什么走 SSH 而不是 DSM WebAPI
+----------------------------
+DSM 的 WebAPI（`/webapi/entry.cgi`）当然能算 CPU 和内存，但它算不了这台
+NAS 上真正值得上屏的几件事：`mdstat` 里阵列是不是 `[UUUU]`、`btrfs scrub`
+上次跑在什么时候、Time Machine 最后一个 band 落在几小时前、容器是不是全在
+跑。这些只有登进机器才看得见。
+
+而登录通道**已经有了**：这台 NAS 的 root 免密 SSH 一直可用（`-p 8192`），
+是 `synology-dsm-ops` 里三分钟体检用的同一条。走它等于零新增凭据——不用
+在机器上建服务账号、不用把密码写进 `/etc/nas-panel.conf`、不用维护 DSM 的
+session（那玩意儿会过期，过期了要重新登录，而"重新登录"这一步在 ucode 里
+就是一份额外的状态）。
+
+代价是每次采集要多一次 SSH 握手。实测往返 **180ms**（2026-11-12），30 秒
+一次就是 0.6% 的占用，比路由器上多挂一个 CGI 便宜。
+
+为什么是 30 秒
+-------------
+空间、阵列、温度这几件事的变化尺度是小时，不是秒。1 秒一次只会让 SSH
+握手白烧 CPU。原来那个 `nas-poll`（2026-11-08 砍页后停用）就是 30 秒。
+
+为什么先 sleep 0.5 秒再采第二拍
+------------------------------
+CPU 使用率和网卡速率都是**差分**量：要两次读数才有一个速率。0.5 秒的窗口
+足够让 SSD 缓存把抖动平均掉，又不至于让一次采集拖到两秒。整份采集实测
+约 0.9 秒。
+
+输出约定
+--------
+一行 JSON，键名与 `panel/scenes/nas/scene.py` 里的 `r()` 一一对应。
+**任何一项取不到就给 `–`，不要省略键**：场景侧的 `r()` 有 fallback，
+键没了和值是 `–` 在屏上长得一样，但在 `--live -v` 的日志里不一样。
+
+失败时输出 `{"ok":"0","status":"OFFLINE"}`：宁可让首页说"存储离线"，
+也不要吐半份数据——半份数据会让"阵列正常"这句话变成假的（阵列那一格
+会拿着上一代的判断继续绿着）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+
+import time
+
+# 运行期脚本的模块加载器全仓只有一份（见 scripts/_bootstrap.py 头注）。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _bootstrap  # noqa: E402
+
+
+_t = _bootstrap.load_i18n().t
+
+#: NAS 的连接参数。端口不是 22：群晖允许改 SSH 端口，这台改成了 8192，
+#: 而 22 也还开着（见 `synology-dsm-ops` §三的反直觉事实）。连 22 也能
+#: 进，但那是 DSM 自己的 sshd 兜底，端口写对少一层猜测。
+
+def _tr_walk(obj):
+    """出口统一翻译（v69 架构）：内部保持中文规范形，出口翻。"""
+    if isinstance(obj, dict):
+        return {k: _tr_walk(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_tr_walk(v) for v in obj]
+    if isinstance(obj, str):
+        whole = _t(obj)
+        if whole != obj:
+            return whole
+        import re as _re
+        return _re.sub(r"[\u4e00-\u9fff]+", lambda m: _t(m.group(0)), obj)
+    return obj
+
+
+_site = _bootstrap.load_site()
+HOST = _site.get("nas.ssh", "")
+PORT = 8192
+
+#: SSH 超时。NAS 在 30 秒节拍里偶尔会卡一下（btrfs 卡在元数据上），
+#: 4 秒连不上就当"这一拍没采到"，不重试——下一拍 30 秒后还会来。
+CONNECT_TIMEOUT = 4
+
+#: Companion 的 exec 上限是 20 秒（它写死 `max:20000`）。这里自己留余量，
+#: 卡住时让脚本先死，输出 OFFLINE，而不是被 Companion 杀掉（杀掉就等于
+#: 变量保持上一代的值，屏上看不出"这次没采到"）。
+HARD_LIMIT = 12
+
+#: 远端脚本。只用 DSM 自带的东西（busybox/GNU 混合），不依赖装任何包。
+#: 每段都以 `#:` 开头打一个段名，解析在下面按段做——比让 shell 直接拼
+#: JSON 安全得多（btrfs 的输出里带引号和 tab）。
+REMOTE = r"""
+PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
+
+echo "#:df"
+df -P /volume1 2>/dev/null | awk 'NR==2{print $2, $3, $4, $5}'
+
+echo "#:md2"
+awk '/^md2 /{print "level", $4}' /proc/mdstat 2>/dev/null
+awk '/^md2 /{getline; print}' /proc/mdstat 2>/dev/null \
+  | grep -o '\[[0-9]*/[0-9]*\]' | head -1
+awk '/^md2 /{getline; print}' /proc/mdstat 2>/dev/null \
+  | grep -o '\[[U_]*\]' | head -1
+
+echo "#:md3"
+awk '/^md3 /{print "level", $4}' /proc/mdstat 2>/dev/null
+awk '/^md3 /{getline; print}' /proc/mdstat 2>/dev/null \
+  | grep -o '\[[U_]*\]' | head -1
+
+echo "#:temp"
+# hwmon0 是 coretemp：4 个核 + 1 个封装，取最高那一颗当 CPU 温度。
+cat /sys/class/hwmon/hwmon0/temp*_input 2>/dev/null | sort -n | tail -1
+# 盘温只能问 SMART（这台机的 hwmon 里没有硬盘传感器）。`-n standby`
+# 是关键：盘在休眠时 smartctl 直接退出、**不唤醒**，于是屏上写"休眠"
+# 而不是让采集器每 30 秒把四块 WD 紫盘叫醒一次。
+for d in sda sdb sdc sdd; do
+  t=$(/usr/bin/smartctl -n standby -A -d sat /dev/$d 2>/dev/null \
+      | awk '/^194 /{print $10}')
+  echo "${d} ${t:--}"
+done
+
+echo "#:scrub"
+btrfs scrub status /volume1 2>/dev/null | head -4
+
+echo "#:bak"
+for b in /volume1/TimeMachine/*.sparsebundle; do
+  [ -d "$b" ] || continue
+  f=$(find "$b/bands" -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null \
+      | sort -n | tail -1)
+  echo "$(basename "$b" .sparsebundle) ${f%%.*}"
+done
+
+echo "#:docker"
+/usr/local/bin/docker ps -q 2>/dev/null | wc -l
+/usr/local/bin/docker ps -aq 2>/dev/null | wc -l
+
+echo "#:mem"
+free -m 2>/dev/null | awk '/^Mem:/{print $2, $3, $7}'
+
+echo "#:s1"
+head -1 /proc/stat
+awk '/:/{if ($1 != "lo:") {rx += $2; tx += $10}} END{print rx, tx}' /proc/net/dev
+
+sleep 0.5
+
+echo "#:s2"
+head -1 /proc/stat
+awk '/:/{if ($1 != "lo:") {rx += $2; tx += $10}} END{print rx, tx}' /proc/net/dev
+"""
+
+
+# ----------------------------------------------------------------------
+# 远程执行
+# ----------------------------------------------------------------------
+
+def _collect() -> str:
+    """一次性把远端脚本跑完，返回原始文本。失败返回空串。"""
+    try:
+        out = subprocess.run(
+            ["ssh", "-p", str(PORT),
+             "-o", "BatchMode=yes",                    # 不要交互式问密码
+             "-o", "StrictHostKeyChecking=accept-new",
+             "-o", "ConnectTimeout=%d" % CONNECT_TIMEOUT,
+             "-o", "LogLevel=ERROR",
+             HOST, "bash -s"],
+            input=REMOTE.encode("utf-8"),
+            capture_output=True, timeout=HARD_LIMIT)
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    if out.returncode != 0:
+        return ""
+    return out.stdout.decode("utf-8", "replace")
+
+
+def _blocks(raw: str) -> dict:
+    """按 `#:段名` 切段。段内保留原始行，解析交给各自的函数。"""
+    out, cur = {}, None
+    for line in raw.splitlines():
+        if line.startswith("#:"):
+            cur = line[2:].strip()
+            out[cur] = []
+        elif cur:
+            out[cur].append(line)
+    return out
+
+
+# ----------------------------------------------------------------------
+# 各段 → 字段
+# ----------------------------------------------------------------------
+
+def _human(n: float) -> str:
+    """1024 进制的人读单位。**量级留在值里**，单位槽只写 `B/s`（见 spec）。"""
+    for unit in ("", "K", "M", "G", "T", "P"):
+        if abs(n) < 1024 or unit == "P":
+            if unit == "":
+                return "%.0f" % n
+            return "%.1f%s" % (n, unit) if n < 100 else "%.0f%s" % (n, unit)
+        n /= 1024.0
+    return "%.1fP" % n
+
+
+def _human_df(kb: float) -> str:
+    """df 给的是 1K 块。主值预算 6 半角，所以这里只留一位小数。"""
+    return _human(kb * 1024.0).replace(".0", "")
+
+
+def _df(lines):
+    """`[总, 已用, 可用, 使用率%]` → (pct, 总, 已用, 可用)。"""
+    if not lines:
+        return None
+    parts = lines[0].split()
+    if len(parts) < 4:
+        return None
+    try:
+        total, used, avail = (float(parts[0]), float(parts[1]), float(parts[2]))
+        pct = float(parts[3].rstrip("%"))
+    except ValueError:
+        return None
+    return pct, _human_df(total), _human_df(used), _human_df(avail)
+
+
+def _raid(lines, label: str):
+    """mdstat 的一段 → `(级别, 缺失盘数, 有没有读到成员表)`。
+
+    缺失盘数是**从 `[UUUU]` 里数下划线**，不是从 `[4/4]` 里减：前者说的是
+    "哪几个成员不在位"，后者说的是"4 个槽位里有 4 个在跑"——降级时两个
+    都会变，但 `[3/4]` 也可能只是成员数配置不同。`_` 只有一个含义。
+
+    **顺序要紧**：先判 `{U,_}` 那个，再判 `[4/4]`。反过来写的第一版把
+    `[UUUU]` 当成"里面没有下划线，所以是成员表 `[4/4]`"直接跳过了，
+    于是阵列那格永远读不到状态、缓存那格永远写_t("未装")——两格都错，
+    而错法长得像"这台机器没有 NVMe"。
+    """
+    level, flags = "", ""
+    for ln in lines:
+        body = ln.strip()[1:-1] if ln.strip().startswith("[") else None
+        if ln.startswith("level"):
+            level = ln.split(None, 1)[1].upper()
+        elif body and body and set(body) <= {"U", "_"}:
+            flags = body
+    bad = flags.count("_") if flags else 0
+    return level, bad, len(flags), bool(flags)
+
+
+def _scrub(lines):
+    """btrfs scrub 的输出 → `(天数, 错误数, 是不是正在跑)`。
+
+    两种形态：
+
+        scrub started at Fri Aug 14 00:00:04 2026 and finished after 04:31:16
+        scrub started at Wed Nov 12 09:00:00 2026 and is running for 00:12:33
+
+    天数在**远端**算不了（要 `date -d`，而 busybox 的 date 未必认
+    "Fri Aug 14 00:00:04 2026" 这种双空格格式），所以这一格交给本机：
+    把日期串原样带回来，用 `time.strptime` 解析。
+    """
+    started, days, err, running = "", "–", 0, False
+    for ln in lines:
+        s = ln.strip()
+        if "scrub started at" in s and " and " in s:
+            started = s.split("scrub started at", 1)[1].split(" and ", 1)[0].strip()
+            running = "is running" in s
+        if "with" in s and "errors" in s:
+            try:
+                err = int(s.split("with", 1)[1].split("errors")[0].strip().split()[0])
+            except (ValueError, IndexError):
+                pass
+        if "no errors found" in s:
+            err = 0
+    if started:
+        try:
+            t = time.mktime(time.strptime(started, "%a %b %d %H:%M:%S %Y"))
+            days = str(max(0, int((time.time() - t) / 86400)))
+        except ValueError:
+            days = "–"
+    return days, err, running
+
+
+def _bak(lines):
+    """Time Machine 的 band 时间 → `(最近一次几小时前, 名字)`。"""
+    best_h, best_n = "–", "–"
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) != 2:
+            continue
+        name, ts = parts[0], parts[1]
+        try:
+            age = (time.time() - float(ts)) / 3600.0
+        except ValueError:
+            continue
+        if best_h == "–" or age < float(best_h):
+            best_h, best_n = "%d" % max(0, age), name
+    return best_h, best_n
+
+
+def _cpu(l1: str, l2: str):
+    """两拍 `/proc/stat` → 使用率百分比。"""
+    def nums(line):
+        try:
+            return [int(x) for x in line.split()[1:]]
+        except ValueError:
+            return None
+    a, b = nums(l1), nums(l2)
+    if not a or not b or len(a) < 4 or len(b) < 4:
+        return "–"
+    # idle 是第 4 项（0 起第 3），iowait 是第 5 项。iowait 算"不忙"：
+    # 一块盘卡住时 NAS 的 CPU 可以 90% iowait，那时候"很忙"是假象。
+    idle_a = a[3] + (a[4] if len(a) > 4 else 0)
+    idle_b = b[3] + (b[4] if len(b) > 4 else 0)
+    dt = sum(b) - sum(a)
+    if dt <= 0:
+        return "–"
+    return "%.0f" % max(0.0, min(100.0, 100.0 * (1 - (idle_b - idle_a) / dt)))
+
+
+def _net(l1: str, l2: str, span: float):
+    """两拍 `/proc/net/dev` 的累计字节 → 上下行速率（字节/秒）。"""
+    def nums(line):
+        try:
+            p = line.split()
+            return int(p[0]), int(p[1])
+        except (ValueError, IndexError):
+            return None
+    a, b = nums(l1), nums(l2)
+    if not a or not b or span <= 0:
+        return "–", "–"
+    dn = max(0, b[0] - a[0]) / span
+    up = max(0, b[1] - a[1]) / span
+    return _human(dn), _human(up)
+
+
+# ----------------------------------------------------------------------
+# 主流程
+# ----------------------------------------------------------------------
+
+def main() -> int:
+    t0 = time.time()
+    raw = _collect()
+    if not raw.strip():
+        print(json.dumps({"ok": "0", "status": "OFFLINE"}))
+        return 0
+
+    blk = _blocks(raw)
+    out = {"ok": "1", "status": "OK"}
+
+    d = _df(blk.get("df"))
+    if d:
+        out["sp"] = "%.0f" % d[0]
+        out["sp_t"], out["sp_u"], out["sp_a"] = d[1], d[2], d[3]
+    else:
+        out.update(sp="–", sp_t="–", sp_u="–", sp_a="–")
+
+    level, bad, total, seen = _raid(blk.get("md2", []), "md2")
+    out["pool"] = level or "–"
+    out["pool_bad"] = str(bad) if seen else "–"
+    # 成员总数：屏上要能说"4 盘在位"。只给"缺几块"的时候，正常态会写成
+    # "缺 0 盘"——一句话里有一半是废话，而缺的那块真出问题时反而没人读。
+    out["pool_n"] = str(total) if seen else "–"
+
+    clevel, cbad, _cn, cseen = _raid(blk.get("md3", []), "md3")
+    # 没有 md3 = 没插 NVMe 缓存。这不是故障，是没配。
+    out["cache"] = (_t("正常") if cbad == 0 else _t("降级")) if cseen else _t("未装")
+    out["cache_bad"] = str(cbad)
+
+    # coretemp 是毫摄氏度；盘温那几行是 "sda 35"，盘休眠时是 "sda -"。
+    lines = [ln.strip() for ln in blk.get("temp", []) if ln.strip()]
+    out["cpu_t"] = "–"
+    if lines and lines[0].isdigit():
+        out["cpu_t"] = str(int(lines[0]) // 1000)
+    hot, awake = 0, 0
+    for ln in lines[1:]:
+        parts = ln.split()
+        if len(parts) != 2 or not parts[1].isdigit():
+            continue
+        awake += 1
+        hot = max(hot, int(parts[1]))
+    # 四块盘都在休眠 → 没有盘温可说。写"休眠"比写 0°C 诚实，也比写 "–"
+    # 多一个信息：**这套盘现在没在转**，而这也是用户会在意的一件事。
+    out["dsk"] = str(hot) if awake else "–"
+    out["dsk_sleep"] = "1" if not awake else "0"
+
+    days, err, running = _scrub(blk.get("scrub", []))
+    out["scrub_d"] = days
+    out["scrub_err"] = str(err)
+    out["scrub_run"] = "1" if running else "0"
+
+    out["bak_h"], out["bak_n"] = _bak(blk.get("bak", []))
+
+    dock = [ln.strip() for ln in blk.get("docker", []) if ln.strip()]
+    try:
+        run, allc = int(dock[0]), int(dock[1])
+        out["cont"] = "%d/%d" % (run, allc)
+        out["cont_bad"] = str(max(0, allc - run))
+    except (IndexError, ValueError):
+        out.update(cont="–", cont_bad="–")
+
+    mem = "".join(blk.get("mem", [])).split()
+    if len(mem) >= 3:
+        try:
+            total, used = float(mem[0]), float(mem[1])
+            # 用 `used` 而不是 `1 - available`：`free` 的 used 已经扣掉了
+            # buff/cache，和 DSM 资源监控那个"内存使用率"是同一个口径。
+            # 写成 `1 - available/total` 的第一版在这台机器上算出 64%，
+            # 而 DSM 自己显示 23%——差的那 41 个点全是可回收的 page cache，
+            # 屏上写 64% 等于天天报一次假警。
+            out["mem"] = "%.0f" % max(0.0, min(100.0, 100.0 * used / total))
+            out["mem_t"] = "%.0f" % total
+        except (ValueError, ZeroDivisionError):
+            out.update(mem="–", mem_t="–")
+
+    s1, s2 = blk.get("s1", []), blk.get("s2", [])
+    out["cpu"] = _cpu(s1[0] if s1 else "", s2[0] if s2 else "")
+    span = time.time() - t0
+    out["dn"], out["up"] = _net(s1[1] if len(s1) > 1 else "",
+                                s2[1] if len(s2) > 1 else "", span)
+
+    out["ms"] = "%d" % ((time.time() - t0) * 1000)
+    print(json.dumps(_tr_walk(out), ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

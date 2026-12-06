@@ -1,0 +1,30 @@
+# /etc/panel-kit.conf（600）—— 路由器 CGI 的环境绑定。
+# cp 到路由器 /etc/panel-kit.conf 后填真值。只填你有的段。
+# 读不到的键给空串，对应 CGI 降级（不报假数）。
+
+# 写端点共享口令（clashset.cgi / haact.cgi 的 ?k= 参数）。
+# 生成：openssl rand -hex 16；同一个值填进面板机 ~/.panel-kit/site.json
+# 的 router.write_key。不配则写端点拒绝服务（fail-closed）。
+PANEL_WRITE_KEY=<随机串，与 site.json router.write_key 一致>
+
+# Home Assistant
+HA_BASE=http://10.0.0.181
+HA_TOKEN=<HA 长期访问令牌>
+
+# PVE
+PVE_API=https://10.0.0.3:8006/api2/json
+PVE_WEB=https://10.0.0.3:8006/
+PVE_TOKEN=<PVE API token>
+# 可选：PVE 证书公钥钉扎（base64 sha256 SPKI）。配了就不再 -k 盲信自签证书。
+# 取法：openssl s_client -connect <pve>:8006 </dev/null 2>/dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der 2>/dev/null | openssl dgst -sha256 -binary | base64
+PVE_PIN=
+
+# NAS / 飞牛
+NAS_HOST=10.0.0.5
+DSM_WEB=http://10.0.0.5:5000/
+FNOS_SSH=user@10.0.0.11
+FNOS_WEB=http://10.0.0.11:5666/
+
+# 旁路由（OpenClash/mihomo）
+CLASH_WEB=http://10.0.0.8/
+GATEWAY_HOST=10.0.0.7

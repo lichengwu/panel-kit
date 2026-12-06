@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>N4 虚拟面板</title>
+<style>
+	:root {
+		--bg: #0b0c10;
+		--panel: #14161c;
+		--edge: #232733;
+		--fg: #e8eaf0;
+		--dim: #8b93a7;
+		--acc: #6aa8ff;
+	}
+	* { box-sizing: border-box; }
+	html, body {
+		margin: 0; height: 100%;
+		background: radial-gradient(1100px 620px at 50% -10%, #1b1f2a 0%, var(--bg) 60%);
+		color: var(--fg);
+		font: 13px/1.45 -apple-system, "SF Pro Text", "Helvetica Neue", "PingFang SC", sans-serif;
+		-webkit-font-smoothing: antialiased;
+	}
+	body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 24px; }
+
+	.hud {
+		display: flex; align-items: center; gap: 14px;
+		color: var(--dim); font-variant-numeric: tabular-nums;
+		font-size: 12px; letter-spacing: .02em;
+	}
+	.hud .dot { width: 7px; height: 7px; border-radius: 50%; background: #3a4050; }
+	.hud .dot.on { background: #3ddc84; box-shadow: 0 0 8px #3ddc84aa; }
+	.hud b { color: var(--fg); font-weight: 600; }
+
+	.device {
+		background: linear-gradient(180deg, #1a1d25 0%, #101218 100%);
+		border: 1px solid var(--edge);
+		border-radius: 20px;
+		padding: 18px;
+		box-shadow: 0 24px 60px -20px #000, inset 0 1px 0 #ffffff0d;
+	}
+	.grid {
+		display: grid;
+		grid-template-columns: repeat(5, 88px);
+		grid-template-rows: repeat(4, 88px);
+		gap: 9px;
+	}
+	.key {
+		position: relative;
+		background: #000;
+		border-radius: 10px;
+		overflow: hidden;
+		cursor: pointer;
+		box-shadow: inset 0 0 0 1px #ffffff10;
+		transition: box-shadow .12s, transform .06s;
+		user-select: none;
+		-webkit-user-select: none;
+		touch-action: none;
+	}
+	.key canvas { display: block; width: 100%; height: 100%; }
+	.key.empty { box-shadow: inset 0 0 0 1px #ffffff08; }
+	.key.pressed { box-shadow: inset 0 0 0 2px var(--acc), 0 0 14px #6aa8ff55; transform: translateY(1px); }
+	.key.hover { box-shadow: inset 0 0 0 2px #ffffff40; }
+	.key.rotary::after {
+		content: "";
+		position: absolute; right: 5px; bottom: 5px;
+		width: 8px; height: 8px; border-radius: 50%;
+		border: 1.5px solid #ffffff45;
+		background: #ffffff14;
+		pointer-events: none;
+	}
+	.key.hover.rotary::after { border-color: var(--acc); background: #6aa8ff33; }
+
+	.hint { color: var(--dim); font-size: 12px; text-align: center; max-width: 620px; }
+	.hint kbd {
+		display: inline-block; min-width: 18px; padding: 1px 5px; margin: 0 1px;
+		background: #ffffff10; border: 1px solid #ffffff1f; border-bottom-width: 2px;
+		border-radius: 4px; font: 11px/1.5 ui-monospace, Menlo, monospace; color: #d6dbe8;
+	}
+	#flash {
+		position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+		background: #1c2130ee; border: 1px solid #2b3244; color: #dfe5f2;
+		padding: 7px 12px; border-radius: 9px; font-size: 12px;
+		opacity: 0; transition: opacity .18s; pointer-events: none;
+	}
+	#flash.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<div class="hud">
+	<span class="dot" id="live"></span>
+	<span>页 <b id="page">–</b></span>
+	<span>亮度 <b id="bri">–</b></span>
+	<span id="sid" style="opacity:.65"></span>
+</div>
+
+<div class="device">
+	<div class="grid" id="grid"></div>
+</div>
+
+<div class="hint">
+	按键 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><kbd>5</kbd> /
+	<kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd><kbd>T</kbd> /
+	<kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd><kbd>G</kbd> /
+	<kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd><kbd>B</kbd>
+	　旋钮 <kbd>[</kbd> <kbd>]</kbd>（鼠标停在哪列就旋哪列的旋钮，滚轮同效）
+	<div style="margin-top:6px;opacity:.78">
+		第 1–2 行 内容格（按 = 跳转）　·　第 3 行 旋钮状态条屏（<b style="color:#8b93a7">只显示，按下无动作</b>）　·　第 4 行 旋钮（按 + 转）
+	</div>
+</div>
+
+<div id="flash"></div>
+
+<script>
+(() => {
+	const ROWS = 4, COLS = 5, ROTARY_ROW = 3
+	const KEYMAP = {
+		Digit1:[0,0], Digit2:[0,1], Digit3:[0,2], Digit4:[0,3], Digit5:[0,4],
+		KeyQ:[1,0], KeyW:[1,1], KeyE:[1,2], KeyR:[1,3], KeyT:[1,4],
+		KeyA:[2,0], KeyS:[2,1], KeyD:[2,2], KeyF:[2,3], KeyG:[2,4],
+		KeyZ:[3,0], KeyX:[3,1], KeyC:[3,2], KeyV:[3,3], KeyB:[3,4],
+	}
+
+	const gridEl = document.getElementById('grid')
+	const pageEl = document.getElementById('page')
+	const briEl = document.getElementById('bri')
+	const liveEl = document.getElementById('live')
+	const sidEl = document.getElementById('sid')
+	const flashEl = document.getElementById('flash')
+
+	/** @type {Map<string,{el:HTMLElement,canvas:HTMLCanvasElement,ctx:CanvasRenderingContext2D,v:number,side:number}>} */
+	const keys = new Map()
+	let hoverCol = 0
+	let since = 0
+	let downId = null
+
+	for (let r = 0; r < ROWS; r++) {
+		for (let c = 0; c < COLS; c++) {
+			const el = document.createElement('div')
+			el.className = 'key empty' + (r === ROTARY_ROW ? ' rotary' : '')
+			el.dataset.id = r + '/' + c
+			const canvas = document.createElement('canvas')
+			canvas.width = 80; canvas.height = 80
+			el.appendChild(canvas)
+			gridEl.appendChild(el)
+			keys.set(r + '/' + c, { el, canvas, ctx: canvas.getContext('2d'), v: -1, side: 80 })
+
+			el.addEventListener('pointerdown', (ev) => {
+				ev.preventDefault()
+				el.setPointerCapture?.(ev.pointerId)
+				hoverCol = c
+				downId = r + '/' + c
+				send({ kind: 'down', id: downId })
+			})
+			const release = () => {
+				if (downId === r + '/' + c) {
+					send({ kind: 'up', id: downId })
+					downId = null
+				}
+			}
+			el.addEventListener('pointerup', release)
+			el.addEventListener('pointercancel', release)
+			el.addEventListener('pointerenter', () => { hoverCol = c; el.classList.add('hover') })
+			el.addEventListener('pointerleave', () => { el.classList.remove('hover') })
+
+			// 滚轮：只对旋钮行有意义，但停在哪一列都能滚
+			el.addEventListener('wheel', (ev) => {
+				ev.preventDefault()
+				if (r !== ROTARY_ROW) return
+				send({ kind: 'rotate', id: r + '/' + c, dir: ev.deltaY > 0 ? 'right' : 'left' })
+			}, { passive: false })
+		}
+	}
+
+	async function send(payload) {
+		try {
+			const r = await fetch('/input', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload),
+			})
+			const j = await r.json()
+			if (!j.ok) flash(`${payload.kind} ${payload.id} 失败：${j.error}`)
+		} catch (e) {
+			flash('请求失败：' + e.message)
+		}
+	}
+
+	let flashTimer = 0
+	function flash(text) {
+		flashEl.textContent = text
+		flashEl.classList.add('show')
+		clearTimeout(flashTimer)
+		flashTimer = setTimeout(() => flashEl.classList.remove('show'), 2600)
+	}
+
+	function drawCell(id, cell) {
+		const k = keys.get(id)
+		if (!k) return
+		if (cell.v !== undefined) k.v = cell.v
+		k.el.classList.toggle('empty', !cell.data)
+		k.el.classList.toggle('pressed', !!cell.pressed)
+
+		if (!cell.data) {
+			k.ctx.clearRect(0, 0, k.canvas.width, k.canvas.height)
+			k.canvas.style.background = cell.color || '#000'
+			return
+		}
+		if (k.side !== cell.w) {
+			k.canvas.width = cell.w
+			k.canvas.height = cell.h
+			k.side = cell.w
+		}
+		const bin = atob(cell.data)
+		const bytes = new Uint8ClampedArray(bin.length)
+		for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+		try {
+			k.ctx.putImageData(new ImageData(bytes, cell.w, cell.h), 0, 0)
+			k.canvas.style.background = 'transparent'
+		} catch (e) {
+			flash('解码失败：' + e.message)
+		}
+	}
+
+	function clearAll() {
+		for (const k of keys.values()) {
+			k.ctx.clearRect(0, 0, k.canvas.width, k.canvas.height)
+			k.el.classList.add('empty')
+		}
+	}
+
+	async function poll() {
+		try {
+			const r = await fetch('/state?since=' + since, { cache: 'no-store' })
+			if (!r.ok) throw new Error('HTTP ' + r.status)
+			const s = await r.json()
+
+			liveEl.classList.toggle('on', !!s.live)
+			pageEl.textContent = s.page == null ? '–' : s.page
+			briEl.textContent = (s.brightness == null ? '–' : s.brightness) + '%'
+			sidEl.textContent = s.surfaceId || ''
+
+			if (s.v >= since) {
+				const changed = s.cells || {}
+				let any = false
+				for (const id in changed) { drawCell(id, changed[id]); any = true }
+				if (!any && s.v !== since && !Object.keys(changed).length && s.v > since) {
+					// 只是亮度/页号变了，或者格子被 blank 清空
+					if (s.v > since && s.drawCount === 0) clearAll()
+				}
+				since = s.v
+			}
+		} catch (e) {
+			liveEl.classList.remove('on')
+		} finally {
+			setTimeout(poll, 220)
+		}
+	}
+
+	// 主动作：按键（按下-抬起），与真机一致
+	window.addEventListener('keydown', (ev) => {
+		if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+		if (ev.code === 'BracketLeft' || ev.code === 'BracketRight') {
+			ev.preventDefault()
+			if (ev.repeat) return
+			send({ kind: 'rotate', id: ROTARY_ROW + '/' + hoverCol, dir: ev.code === 'BracketLeft' ? 'left' : 'right' })
+			return
+		}
+		const pos = KEYMAP[ev.code]
+		if (!pos) return
+		ev.preventDefault()
+		if (ev.repeat) return
+		const id = pos[0] + '/' + pos[1]
+		hoverCol = pos[1]
+		keys.get(id)?.el.classList.add('pressed')
+		send({ kind: 'down', id })
+	}, { capture: true })
+
+	window.addEventListener('keyup', (ev) => {
+		const pos = KEYMAP[ev.code]
+		if (!pos) return
+		ev.preventDefault()
+		const id = pos[0] + '/' + pos[1]
+		keys.get(id)?.el.classList.remove('pressed')
+		send({ kind: 'up', id })
+	}, { capture: true })
+
+	// 窗口失焦时把所有按下状态补一个 up，避免卡住
+	window.addEventListener('blur', () => {
+		if (downId) { send({ kind: 'up', id: downId }); downId = null }
+		for (const k of keys.values()) k.el.classList.remove('pressed')
+	})
+
+	poll()
+})()
+</script>
+</body>
+</html>

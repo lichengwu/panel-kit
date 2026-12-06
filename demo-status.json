@@ -1,0 +1,11 @@
+{
+  "net": {"status": "OK", "cpu": 23, "mem": 41, "conns_pct": 35, "temp": 52,
+          "lat_lan": 0.4, "lat_gh": 89, "loss_lan": 0, "loss_gh": 12,
+          "wan_state": "UP", "lat_wan": 32, "loss_wan": 0},
+  "pve": {"status": "OK", "cpu": 38, "mem": 61, "disk_worst": 55},
+  "ha": {"status": "OK", "doors_open": 0, "pm25": 18},
+  "mac": {"status": "OK", "ok": 1, "cpu": 35, "mem": 62, "swp": 41, "dsk": 71,
+          "ct": 58, "gt": 52, "gm": 23},
+  "nas": {"status": "OK", "sp": 67, "pool_bad": 0, "cache_bad": 0, "dsk": 38,
+          "scrub_d": 12, "cpu": 15, "mem": 44, "cont_bad": 0, "bak_h": 3}
+}

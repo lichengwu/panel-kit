@@ -1,0 +1,10 @@
+# /etc/nas-panel.conf（600）—— naspanel.cgi 的 DSM 凭据，cp 成 /etc/nas-panel.conf 后填真值
+# 密码经 POST + urlencode 发送，不进 URL/命令行；但 5000 是明文 HTTP，
+# 嗅探仍可见。推荐 5001 + DSM_SCHEME=https + DSM_PIN 钉扎自签证书。
+DSM_HOST=10.0.0.5
+DSM_PORT=5000
+DSM_USER=naspanel
+DSM_PASS=<DSM 只读账号密码>
+# 可选：https + 证书公钥钉扎（base64 sha256 SPKI，取法见 panel-kit.conf.example 的 PVE_PIN）
+DSM_SCHEME=
+DSM_PIN=

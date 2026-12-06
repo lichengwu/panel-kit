@@ -1,0 +1,53 @@
+{
+ "_readme": "cp 到路由器 /etc/ha-entities.json。实体 ID 在 HA 开发者工具→状态 里查。",
+ "lights": [
+  {
+   "id": "light.your_desk_lamp",
+   "name": "台灯",
+   "room": "bedroom",
+   "dim": 1
+  },
+  {
+   "id": "switch.your_wall_switch",
+   "name": "卧室灯",
+   "room": "bedroom",
+   "dim": 0
+  }
+ ],
+ "rooms": [
+  {
+   "key": "bedroom",
+   "name": "卧室",
+   "temp": "sensor.your_temp",
+   "hum": "sensor.your_hum"
+  },
+  {
+   "key": "living",
+   "name": "客厅",
+   "temp": "",
+   "hum": ""
+  }
+ ],
+ "doors": [
+  {
+   "id": "binary_sensor.your_window",
+   "name": "客厅窗"
+  }
+ ],
+ "single": {
+  "pm25": "sensor.your_pm25",
+  "filter": "sensor.your_filter",
+  "purifier": "fan.your_purifier",
+  "ac1": "climate.your_ac",
+  "ac2": "",
+  "gas": "",
+  "smoke": "",
+  "person": "",
+  "curtain": "",
+  "blast": ""
+ },
+ "screenoff": [
+  "light.your_desk_strip",
+  "light.your_desk_lamp"
+ ]
+}

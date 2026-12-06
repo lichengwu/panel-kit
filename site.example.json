@@ -1,0 +1,55 @@
+{
+ "_readme": "cp 到 ~/.panel-kit/site.json（chmod 600）。只填你有的段；没填的场景显示'未配置'，不报错。",
+ "router": {
+  "host": "10.0.0.1",
+  "ssh": "root@10.0.0.1",
+  "_write_key": "写端点共享口令（haact.cgi 的 ?k=），与路由器 /etc/panel-kit.conf 的 PANEL_WRITE_KEY 一致；openssl rand -hex 16 生成",
+  "write_key": ""
+ },
+ "clash": {
+  "host": "10.0.0.8"
+ },
+ "pve": {
+  "nodes": [
+   [
+    "pve1",
+    "root@10.0.0.3"
+   ],
+   [
+    "pve2",
+    "root@10.0.0.4"
+   ]
+  ],
+  "api": "https://10.0.0.3:8006/api2/json"
+ },
+ "nas": {
+  "ssh": "root@10.0.0.5"
+ },
+ "ha": {
+  "base": "http://10.0.0.181",
+  "_lux": "自动亮度用的光照传感器实体 ID（HA 开发者工具→状态 里查）",
+  "lux_main": "",
+  "lux_backup": "",
+  "scripts": {
+   "home": "script.arrive_home",
+   "sleep": "script.sleep_mode",
+   "movie": "script.movie_mode",
+   "kids": "script.kids_room"
+  }
+ },
+ "speed": {
+  "_mobile_node": "可选：你所用 ISP 的官方测速节点 URL（从其测速页的前端里取）。不填只用镜像站源",
+  "mobile_node": ""
+ },
+ "devices": {
+  "lamp": {
+   "module": "conn-skydimo",
+   "_router_off_url": "可选：路由器上的关灯 CGI（如 http://<router>/cgi-bin/haact.cgi?act=screenoff）。不填 K3 只关本机灯",
+   "router_off_url": ""
+  }
+ },
+ "surfaces": {
+  "_readme": "真机 surface id 前缀（panel apply 开屏定位用）",
+  "real": "streamdock:"
+ }
+}

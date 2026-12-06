@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""bambu —— 两台拓竹打印机的读数与开关，一个脚本三种用法。
+
+    bambu stat                 一行 JSON：两台的状态　（触发器每 10 秒跑）
+    bambu light p1s [on|off]   舱灯。不给方向 = 翻转，脚本自己读当前状态
+    bambu pause p2s            暂停 / 继续，同样是"看现在是什么再反着做"
+
+为什么读和写合在一个文件里
+--------------------------
+它们要的是同一段东西：TLS 连上 8883、订阅 `device/<sn>/report`、发一条
+`pushall`、等到第一条报表。分成两个脚本，那段就得抄两遍，而抄第二遍的
+那一天，"序列号从哪来""多久算超时"就会各写一个值。
+
+为什么自己写 MQTT 而不用 paho
+-----------------------------
+**这台机器的 `/usr/bin/python3` 是 3.9，里面没有 paho**（2026-11-21 实测：
+`ModuleNotFoundError`）。而 Companion 的 exec 走的是 LaunchServices 给的
+环境，`python3` 到底落到哪个解释器不由这里定——第一版用 paho 上线后
+触发器照跑、日志干净、屏上一片 `—`，查了二十分钟才发现是解释器选错。
+
+所以只用 `socket` + `ssl`，写一个够用的 MQTT 3.1.1 客户端（连、订阅、
+发一条、收一条、断开）。这和 `macstat` 坚持"不 spawn 外部工具"是同一条
+理由：**一个数据源不该因为环境里少了什么而静默失效**。
+
+数据从哪来
+----------
+局域网 MQTT（8883，TLS，用户 `bblp`，密码 = 机器上的 Access Code）。
+不走云端 API：云端要 token、有延迟、断网就瞎，而这台屏就在机器旁边。
+
+凭据不在仓库里
+--------------
+`~/.config/bambu/printers.json`（600）：
+    {"p1s": {"host": ..., "serial": ..., "code": ...}, "p2s": {...}}
+序列号不只是"编号"——主题是 `device/<serial>/report`，写错了照样连得上，
+只是永远收不到报表。**这是本文件最容易踩的坑**：2026-11-21 就在这上面
+浪费了一轮，手上那串 `22E8...` 其实是 P2S 的，配到 P1S 的 IP 上，
+表现是 MQTT 一直 `Not authorized`，看起来像"码错了"。
+
+（顺带一条：P1S 的序列号可以从它自己的 TLS 证书里读出来——
+`openssl s_client -connect <ip>:8883` 的 `subject=CN=01P...`。屏幕上那页
+WLAN 只显示 IP 和 Access Code。）
+
+两台不是同一套字段
+------------------
+P2S 是新固件，多了一套 `state` / `percent` / `remain_time` / `job`，
+但它**保留了老键**（`gcode_state` / `mc_percent` / `mc_remaining_time` /
+`subtask_name`），所以一套解析能吃两台。P2S 也**没有** `chamber_temper`
+——不是读不到，是这台机器根本不报舱温，别去补。
+
+输出
+----
+`stat` 打 `{"ok":1,"p1s":{...},"p2s":{...}}`。`ok` 是整份的健康位，
+每台自己的 `ok` 单独一位。**某台连不上时那台写 `{"ok":0}`，不写旧值**
+——屏上显示 `—` 比显示半小时前的 67% 安全得多。
+
+所有会变的文字都在这里拼好（`rem` / `eta_t` / `hum_t` / `hms_t`），
+因为面板的表达式沙箱只会 concat / jsonpath / join：不会算分钟、不会查表、
+不会比大小写。这条分工和 `macstat` / `nasstat` 完全一样。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+
+# 运行期脚本的模块加载器全仓只有一份（见 scripts/_bootstrap.py 头注）。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _bootstrap  # noqa: E402
+
+# 凭据住 ~/.panel-kit/（开源标准路径）；旧 ~/.config/bambu/ 回落一个版本。
+_new = os.path.expanduser("~/.panel-kit/printers.json")
+_old = os.path.expanduser("~/.config/bambu/printers.json")
+
+_t = _bootstrap.load_i18n().t
+
+CONF = _new if os.path.exists(_new) else _old
+PORT = 8883
+WAIT = 6.0
+
+STATES = {
+    "IDLE": "空闲",
+    "RUNNING": "打印中",
+    "PAUSE": "暂停",
+    "PREPARE": "预热",
+    "FINISH": "完成",
+    "FAILED": "失败",
+    "SLICING": "切片中",
+}
+
+#: 湿度判词的分档（百分比）。AMS 里放的是耗材不是空气，只要到 50% 以上，
+#: PETG / 尼龙就已经在吸水了，所以"该烘"这条线压在 60 而不是 80。
+HUM_WORDS = ((35, "干燥"), (50, "正常"), (60, "偏潮"), (999, "该烘"))
+
+#: 打印速度档。`spd_lvl` 是 1–4，对应机器上的四档（静音 / 标准 / 运动 / 狂暴）。
+#: 这两字的中文名不翻译成"快速/慢速"，因为机器屏幕和 App 上就叫这四个词——
+#: 面板说"运动"、App 说"运动"，人才对得上号。
+SPEED = {1: "静音", 2: "标准", 3: "运动", 4: "狂暴"}
+
+#: 机器名。日志和条屏只出现这三个字母，不写 IP。
+NAME = {"p1s": "P1S", "p2s": "P2S", "both": "两台"}
+
+#: 连按两次的计时器。和 `scripts/act.py` 的 `_age_path` 同一个思路，但用
+#: 文件 mtime 而不是变量：Companion 在一次动作链里对同一个变量的多次写入
+#: 会被合并成尾帧求值，文件是两次独立按下之间唯一共享的状态。
+ARM_DIR = os.path.expanduser("~/.local/state/bambu")
+ARM_WINDOW = 60
+
+#: 上一次 `stat` 的整份结果。存在的理由只有一个：**开灯不该先问机器"灯现在
+#: 是开是关"**。问这一句要完整连一次、订阅、发 pushall、等一份报表，实测
+#: 0.88 秒；而拿到的那份状态 10 秒前就在缓存里了（轮询每 10 秒写一次）。
+#:
+#: 它同时是"乐观更新"的落点：写完盘就把结果存进来，下一轮 `stat` 用
+#: `_PENDING` 里的记录挡住打印机还没反应过来的旧值，屏上不会翻回去再翻过来。
+CACHE = os.path.expanduser("~/.cache/bambu/last.json")
+
+#: 证书指纹钉扎目录。拓竹打印机用自签证书（CN=序列号），CA 验不了；
+#: 但 CERT_NONE 裸奔会让 LAN MITM 偷走 MQTT CONNECT 里的 access code
+#: （= 完全控制打印机）。TOFU：首连记下指纹，之后只认同一张证书。
+#: 打印机换证书后删掉对应 .pin 文件即可重新信任。
+PIN_DIR = os.path.expanduser("~/.cache/panel-kit")
+
+
+def _pin_check(key: str, der: bytes) -> bool:
+    """首见证书落盘（600），再见比对 sha256。不符/读不到都拒连。"""
+    fp = hashlib.sha256(der).hexdigest()
+    path = os.path.join(PIN_DIR, "bambu-%s.pin" % key)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip() == fp
+    except FileNotFoundError:
+        try:
+            os.makedirs(PIN_DIR, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(fp + "\n")
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+#: 乐观更新的有效期。打印机认灯要 2–4 秒、认暂停要 1 秒左右，超过这个窗口
+#: 就不再替它说话——宁可屏上晚一点，也不要长时间撒谎。
+PENDING_TTL = 8.0
+
+
+# ----------------------------------------------------------------------
+# 小工具
+# ----------------------------------------------------------------------
+
+def _num(v, nd=0):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(f, nd) if nd else int(round(f))
+
+
+def _hm(minutes):
+    """分钟 → `1:24` / `26:05`。超过 99 小时给 `99h+`，别撑破格子。"""
+    m = _num(minutes)
+    if m is None or m <= 0:
+        return "—"
+    if m >= 99 * 60:
+        return "99h+"
+    return "%d:%02d" % (m // 60, m % 60)
+
+
+def _eta(minutes):
+    m = _num(minutes)
+    if m is None or m <= 0:
+        return ""
+    return time.strftime("%H:%M", time.localtime(time.time() + m * 60))
+
+
+def _hum_word(pct):
+    for edge, word in HUM_WORDS:
+        if pct < edge:
+            return word
+    return "该烘"
+
+
+def _clip(text: str, width: int = 16) -> str:
+    """把任务名截到能在注脚里读得清的长度。
+
+    注脚只有 96px 宽（12px 字），而拓竹的 `subtask_name` 可以是 20 多个字
+    （`移动充电宝(可更换电池21700)`）。不截的话渲染层会一路 shrink 到 9px
+    ——**字还在，但已经读不了了**，而且会顶到格子边缘。宽度按半角算：
+    CJK 记 2、其余记 1，16 正好是 8 个汉字。
+    """
+    out, w = "", 0
+    for ch in text:
+        cw = 2 if ord(ch) > 0x2E7F else 1
+        if w + cw > width:
+            return out + "…"
+        out += ch
+        w += cw
+    return out
+
+
+def _hum(units, want_id):
+    """AMS 湿度。取 `humidity_raw`（百分比）；没有就返回 None。
+
+    实测：P1S 的 AMS 报 `humidity=4` + `humidity_raw=23`，两个都在。
+    只有老固件才没有 raw，那时候**不显示数字**——档位和百分比不是一回事，
+    把 `4` 当 4% 写出去是错的，而 `档 4` 又要多一层解释。宁可直接空着。
+    """
+    for u in units:
+        if _num(u.get("id"), 0) != want_id:
+            continue
+        return _num(u.get("humidity_raw"))
+    return None
+
+
+def _arm_ok(key: str) -> bool:
+    """这次按下是不是"第二次"。是 → 吃掉标记并返回 True。
+
+    为什么暂停要两道：误触的代价不对称。拧错一颗旋钮没事，**误触暂停会
+    停掉一个 12 小时的打印**——喷嘴悬在半空、热床一直烧着，往往是回来
+    才发现。所以"会改变现实"的那颗键必须按两下。
+    """
+    path = os.path.join(ARM_DIR, "arm-%s" % key)
+    try:
+        fresh = (os.path.exists(path)
+                 and (time.time() - os.path.getmtime(path)) < ARM_WINDOW)
+    except OSError:
+        fresh = False
+    if fresh:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return True
+    try:
+        os.makedirs(ARM_DIR, exist_ok=True)
+        with open(path, "w"):
+            pass
+    except OSError:
+        # 写不了标记就别拦人：宁可少一道确认，也不能让键彻底失灵。
+        return True
+    return False
+
+
+# ----------------------------------------------------------------------
+# 够用的 MQTT 3.1.1（只用 stdlib）
+# ----------------------------------------------------------------------
+
+def _u16(n: int) -> bytes:
+    return struct.pack("!H", n)
+
+
+def _str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return _u16(len(b)) + b
+
+
+class Conn:
+    """一条到打印机的 MQTT 会话。
+
+    只实现本文件用到的那几条：CONNECT / SUBSCRIBE / PUBLISH(qos0) /
+    收 PUBLISH / DISCONNECT。不用 PINGREQ——一次会话活不过 8 秒，而
+    keepalive 给的是 60。
+    """
+
+    def __init__(self, conf, key: str):
+        self.key = key
+        self.host = (conf or {}).get("host")
+        self.sn = (conf or {}).get("serial")
+        self.code = (conf or {}).get("code")
+        self.sock = None
+        self._buf = b""
+        self._pid = 0
+
+    # --- 连接 ---------------------------------------------------------
+    def connect(self, timeout: float = 5.0) -> bool:
+        if not (self.host and self.sn and self.code):
+            return False
+        ctx = ssl.create_default_context()
+        # 自签证书无法走 CA 验证；加密保留，信任由下面的指纹钉扎提供。
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            raw = socket.create_connection((self.host, PORT), timeout=timeout)
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
+            self.sock.settimeout(timeout)
+            # access code 在 CONNECT 里明文发出去之前，先确认对端还是
+            # 首连那张证书（TOFU 钉扎，见 _pin_check）。
+            der = self.sock.getpeercert(binary_form=True)
+            if not der or not _pin_check(self.key, der):
+                self.close()
+                return False
+            # connect flags 0xC2 = 用户名 + 密码 + clean session
+            body = (_str("MQTT") + bytes([4, 0xC2]) + _u16(60)
+                    + _str("bmb%s%d" % (self.key, os.getpid() % 100000))
+                    + _str("bblp") + _str(self.code))
+            self._send(0x10, body)
+            head, data = self._recv(timeout)
+        except (OSError, TimeoutError):
+            self.close()
+            return False
+        # CONNACK：0x20，第二个字节是返回码，0 = 通过
+        if head != 2 or len(data) < 2 or data[1] != 0:
+            self.close()
+            return False
+        return True
+
+    def subscribe(self, topic: str) -> bool:
+        self._pid += 1
+        try:
+            self._send(0x82, _u16(self._pid) + _str(topic) + b"\x00")
+        except OSError:
+            return False
+        return True
+
+    def publish(self, topic: str, payload: str) -> bool:
+        try:
+            self._send(0x30, _str(topic) + payload.encode("utf-8"))
+        except OSError:
+            return False
+        return True
+
+    def send(self, payload: dict) -> bool:
+        return self.publish("device/%s/request" % self.sn, json.dumps(payload))
+
+    def close(self) -> None:
+        if not self.sock:
+            return
+        try:
+            self._send(0xE0, b"")
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.sock = None
+
+    # --- 收发 ---------------------------------------------------------
+    def _send(self, head: int, body: bytes) -> None:
+        if not self.sock:
+            raise OSError("没连上")
+        self.sock.sendall(bytes([head]) + self._varint(len(body)) + body)
+
+    @staticmethod
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            d = n % 128
+            n //= 128
+            out.append(d | 0x80 if n else d)
+            if not n:
+                return bytes(out)
+
+    def _take(self):
+        """从缓冲区里切出一个完整包，不够就返回 None。"""
+        b = self._buf
+        if len(b) < 2:
+            return None
+        mult, val, i = 1, 0, 1
+        while True:
+            if i >= len(b):
+                return None
+            d = b[i]
+            val += (d & 0x7F) * mult
+            mult *= 128
+            i += 1
+            if not d & 0x80:
+                break
+            if mult > 128 ** 4:
+                raise OSError("剩余长度字段坏了")
+        total = i + val
+        if len(b) < total:
+            return None
+        self._buf = b[total:]
+        return b[0] >> 4, b[i:total]
+
+    def _recv(self, timeout: float):
+        end = time.time() + timeout
+        while True:
+            pkt = self._take()
+            if pkt:
+                return pkt
+            left = end - time.time()
+            if left <= 0:
+                raise TimeoutError("等包超时")
+            assert self.sock is not None
+            self.sock.settimeout(max(0.1, left))
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise OSError("对端断开")
+            self._buf += chunk
+
+    def wait_report(self, timeout: float = WAIT):
+        """等到第一条 `print` 报表。返回它的 `print` 字典，等不到返回 None。"""
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return None
+            head, data = self._recv(left)
+            if head != 3 or len(data) < 2:
+                continue
+            tlen = struct.unpack("!H", data[:2])[0]
+            try:
+                body = json.loads(data[2 + tlen:].decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            p = body.get("print")
+            if p:
+                return p
+
+
+def _open(conf, key: str, want_report: bool = True):
+    """连上 + 订阅 + 要一份全量。返回 `(Conn, print_dict|None)`。"""
+    c = Conn(conf, key)
+    if not c.connect():
+        return c, None
+    if not c.subscribe("device/%s/report" % c.sn):
+        c.close()
+        return c, None
+    c.send({"pushing": {"command": "pushall", "sequence_id": "1"}})
+    p = c.wait_report() if want_report else None
+    return c, p
+
+
+# ----------------------------------------------------------------------
+# 报文 → 面板字段
+# ----------------------------------------------------------------------
+
+def _parse(p):
+    ams = p.get("ams") or {}
+    units = ams.get("ams") or []
+    lights = {d.get("node"): d.get("mode") for d in (p.get("lights_report") or [])}
+
+    state = p.get("gcode_state") or p.get("state") or ""
+    st_raw = STATES.get(state, state or "—")
+    st = _t(st_raw)
+    pct = _num(p.get("mc_percent", p.get("percent"))) or 0
+    remain = p.get("mc_remaining_time", p.get("remain_time"))
+
+    noz = _num(p.get("nozzle_temper"))
+    bed = _num(p.get("bed_temper"))
+    eta = _eta(remain)
+
+    hum = _hum(units, 0)
+    hms = len(p.get("hms") or [])
+
+    lay = _num(p.get("layer_num"))
+    tot = _num(p.get("total_layer_num"))
+
+    # v64 合并格：状态+进度一格。三个"拼好的字"都在这里出——表达式沙箱
+    # 不会查表、不会拼带条件的分隔符，这条规矩和 tv/ts 一样。
+    #
+    # sv（标签带）：`P1S·打印中`。空闲/完成/失败都归"未打印"——那一格
+    # 要回答的是"现在有没有在打"，上一单成没成看任务名和 App。
+    # big（主值）：在打/暂停/预热给 `85%`；否则给状态词本身（未打印/离线）。
+    # pv（条的刻度）：不在打时给 0——主值已经不是百分比，条也该空着。
+    busy = st_raw in ("打印中", "暂停", "预热")
+    sv = _t("未打印") if st_raw in ("空闲", "完成", "失败") else st
+    big = ("%d%%" % pct) if busy else sv
+
+    # 第 4 格要"一个格子里两件事"，而表达式沙箱拼不出带条件的分隔符
+    # （"有湿度才写 %"这种它就得写两层三元）。所以主值和注脚都在这里拼。
+    hum_u = "%" if hum is not None else ""
+    tv = "%s°" % (noz if noz is not None else "—")
+    if hum is not None:
+        tv += " %d%s" % (hum, hum_u)
+
+    return {
+        "ok": 1,
+        "st": st,
+        #: v64 合并格的三件套（见上面 busy/sv/big 那段注释）。
+        "sv": sv,               # 标签带右半：打印中 / 未打印 / 暂停 / …
+        "big": big,             # 主值：`85%` 或状态词
+        "pv": pct if busy else 0,   # 条的刻度：不在打 = 空条
+        #: 速度格的注脚：在打写「按一下升档」，否则「打印中可调」。
+        #: 空闲时机器不收 print_speed（2026-11-21 实测），格子得自己说出来。
+        "sp_sub": _t("按一下升档") if busy else _t("打印中可调"),
+        # 这台自己那颗旋钮按下去会变成什么。写"空闲"而不是"完成/失败"：
+        # 旋钮要回答的是"按了有没有用"，不是"上一单成没成"（那在格子里）。
+        "pt": (_t("暂停") if st_raw == "打印中"
+               else (_t("继续") if st_raw == "暂停" else _t("空闲"))),
+        "pct": pct,
+        "rem": _hm(remain),
+        "eta_t": ("%s 完成" % eta) if eta else "",
+        "job": _clip((p.get("subtask_name") or "").strip()) or "—",
+        "lay": "%d/%d" % (lay or 0, tot or 0) if tot else "—",
+        "noz": noz if noz is not None else "—",
+        "bed": bed if bed is not None else "—",
+        #: 第 4 格的主值：`23° 30%`（喷嘴 + AMS 湿度同一行）。热床降为注脚，
+        #: 因为它是这三个数里唯一"看一眼知道没出事就行"的。
+        "tv": tv,
+        #: 第 4 格的注脚：`床 19°`
+        "ts": "床 %s°" % (bed if bed is not None else "—"),
+        "lid": _t({"on": "开", "off": "关", "flashing": "闪"}.get(
+            lights.get("chamber_light"), "—")),
+        "hum": hum if hum is not None else "—",
+        "hum_t": _t(_hum_word(hum)) if hum is not None else "",
+        # 单位也跟着走：没有 AMS 时主值是 `—`，再挂一个 `%` 就成了 `—%`。
+        "hum_u": "%" if hum is not None else "",
+        "hms": hms,
+        "hms_t": _t("告警") if hms else "",
+        "ams": len(units),
+        "hum_ht": _hum(units, 128),   # AMS HT（P2S 的第二个干燥单元）
+        "wifi": _num(str(p.get("wifi_signal") or "").replace("dBm", "")),
+        "spd": _num(p.get("spd_lvl")),
+        # 档名在这里翻好：表达式沙箱不会查表（没有 switch、没有字典），
+        # 而 `spd` 是 1–4 的裸数字，屏上写「2」没人知道那是标准档。
+        "spd_t": _t(SPEED.get(_num(p.get("spd_lvl")), "—")),
+    }
+
+
+def _conf():
+    with open(CONF) as f:
+        return json.load(f)
+
+
+def _tr(text):
+    """运行期文案翻译：整句查 catalog，查不到按中文片段逐词。"""
+    if not isinstance(text, str) or not text:
+        return text
+    whole = _t(text)
+    if whole != text:
+        return whole
+    import re as _re
+    return _re.sub(r"[\u4e00-\u9fff]+", lambda m: _t(m.group(0)), text)
+
+
+#: 出口翻译的豁免键：用户数据（任务名）不翻，翻了会毁掉真实文件名。
+_NO_TR = {"job"}
+
+
+def _tr_walk(obj, key=None):
+    if key in _NO_TR:
+        return obj
+    if isinstance(obj, dict):
+        return {k: _tr_walk(v, k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_tr_walk(v) for v in obj]
+    if isinstance(obj, str):
+        return _tr(obj)
+    return obj
+
+
+def _emit(obj):
+    """把结果打给 Companion。**只打面板认识的键**，`_` 开头的是内部状态。
+
+    每一条写命令（light / pause / speed）都打一整份 `stat` 形状的 JSON，
+    原因见 `cmd_light` 的 docstring：面板只有一次变量写入的机会，而它既要
+    翻格子又要写回执。
+
+    i18n 架构（v69）：**这是唯一 stdout 出口，所有文案在这里统一翻译**。
+    内部状态（缓存、lid=="开" 这类逻辑判断）保持中文规范形，不受语言
+    影响；只有出口翻。新增文案不用记得包 _t()——出口兜底。
+    """
+    clean = {k: v for k, v in obj.items() if not k.startswith("_")}
+    print(json.dumps(_tr_walk(clean),
+                     ensure_ascii=False, separators=(",", ":")))
+
+
+# ----------------------------------------------------------------------
+# 缓存（上一次 stat 的整份结果 + 还没被打印机确认的乐观值）
+# ----------------------------------------------------------------------
+
+def _load_cache():
+    try:
+        with open(CACHE) as f:
+            blob = json.load(f)
+    except (OSError, ValueError):
+        return {}, {}
+    box = blob.get("box") if isinstance(blob, dict) else None
+    pend = blob.get("pending") if isinstance(blob, dict) else None
+    return (box or {}, pend or {})
+
+
+def _save_cache(box, pend):
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        with open(CACHE, "w") as f:
+            json.dump({"box": box, "pending": pend}, f,
+                      ensure_ascii=False, separators=(",", ":"))
+    except OSError:
+        pass  # 缓存写不进去只影响"下一次快不快"，不该让命令失败
+
+
+def _reconcile(box, pend):
+    """把"我刚发出去、打印机还没认"的值盖回去，认了就撤掉。
+
+    没有这一步，乐观更新会自己打自己：屏上刚翻成「关」，一秒后的轮询读到
+    打印机还在报「开」，又翻回来，再过三秒再翻过去——**比慢更糟，看着像
+    键接触不良**。
+    """
+    now = time.time()
+    for side in list(pend):
+        m = box.get(side) or {}
+        fields = pend.get(side) or {}
+        for k in list(fields):
+            v, ts = fields[k]
+            if now - ts > PENDING_TTL or m.get(k) == v:
+                fields.pop(k)
+            else:
+                m[k] = v            # 打印机还没反应过来，先按我说的显示
+        if not fields:
+            pend.pop(side, None)
+    return box, pend
+
+
+def _send_only(conf, key, payload):
+    """连上、发一条、断开。**不等报表**——这一条路径是给"按键"用的。
+
+    省下的就是 `pushall` + 等报表那 0.88 秒里的大头；剩下的 ~0.7 秒是打印机
+    自己的 TLS 握手（实测 TCP 5ms、TLS 700ms，连三次都一样），换不掉了。
+    想再快只能养一个常驻进程握着连接，那是另一个量级的复杂度。
+    """
+    c = Conn(conf, key)
+    if not c.connect():
+        c.close()
+        return False
+    ok = c.send(payload)
+    time.sleep(0.12)
+    c.close()
+    return ok
+
+
+def _offline():
+    """连不上那台的兜底。**不是空 dict**：v64 合并格读 sv/big/pv，
+    缺字段时标签带右半是 `—`、主值空白——屏上像"渲染坏了"而不是"离线"。
+    """
+    return {"ok": 0, "st": "离线", "sv": "离线", "big": "离线", "pv": 0,
+            "pt": "空闲", "spd_t": "—", "sp_sub": "打印中可调",
+            "pct": 0, "rem": "—", "eta_t": "", "job": "—",
+            "tv": "—", "ts": "", "lid": "—", "hum": "—", "hms_t": ""}
+
+
+def _stat_box():
+    """两台并行读一次，返回面板要的那份 JSON。"""
+    conf = _conf()
+    box = {}
+
+    def run(key):
+        c, p = _open(conf.get(key), key)
+        c.close()
+        box[key] = _parse(p) if p else _offline()
+
+    threads = [threading.Thread(target=run, args=(k,), daemon=True)
+               for k in ("p1s", "p2s")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(WAIT + 3)
+
+    for k in ("p1s", "p2s"):
+        box.setdefault(k, _offline())
+    box["ok"] = 1 if any(v.get("ok") for v in (box["p1s"], box["p2s"])) else 0
+    return box
+
+
+# ----------------------------------------------------------------------
+# 子命令
+# ----------------------------------------------------------------------
+
+def cmd_stat(argv):
+    """两台并行读一次。实测 0.88 秒（两台各 0.7 秒 TLS 握手，真的并行）。"""
+    try:
+        _conf()
+    except (OSError, ValueError) as e:
+        _emit({"ok": 0, "err": "配置读不到: %s" % e})
+        return 0
+
+    box = _stat_box()
+
+    # 缓存 + 乐观值的对账：把"我刚发出去、打印机还没认"的值盖回去。
+    box, pend = _reconcile(box, _load_cache()[1])
+    _save_cache(box, pend)
+    _emit(box)
+    return 0
+
+
+def _target(argv):
+    key = (argv[0] if argv else "").lower()
+    if key not in ("p1s", "p2s"):
+        return None, None
+    try:
+        return key, _conf().get(key)
+    except (OSError, ValueError):
+        return key, {}
+
+
+def _targets(argv):
+    """`p1s` / `p2s` / `both` → [(key, conf)]。认不出来返回 None。
+
+    `both` **面板已经不用了**（v52 起 K1/K2 一台一颗），留着是给命令行
+    一次性操作两台：`bambu pause both` 仍然成立，逐台按自己的状态办。
+    舱灯永远只能是单台——两颗灯装在两格上，各开各的。
+    """
+    key = (argv[0] if argv else "").lower()
+    keys = ["p1s", "p2s"] if key == "both" else ([key] if key in ("p1s", "p2s") else [])
+    if not keys:
+        return None
+    try:
+        conf = _conf()
+    except (OSError, ValueError):
+        conf = {}
+    return [(k, conf.get(k)) for k in keys]
+
+
+def cmd_light(argv):
+    """舱灯。`bambu light p1s` = 翻转；`bambu light p1s off` = 直接关。
+
+    **输出是整份状态，不是一句回执。** 这样面板一次变量写入就能同时做两件
+    事：把整格翻过来、把条屏第三行写上"已发 灯关"。以前是"发命令 + 紧跟
+    一条 stat"，两次 exec 串起来 2.2 秒，而且 stat 常常在打印机还没认灯的
+    时候读到旧值——屏上要等下一轮 10 秒轮询才翻，**这就是"点一下反应特别
+    慢"的全部来源**。
+
+    判断"现在是开是关"读的是缓存（上一轮 `stat` 写的，最多 10 秒旧），
+    所以这条路径只有一次连接：0.7 秒 TLS 握手 + 发一包 + 断开。
+
+    P2S 还多一路 `work_light`（灯条），这里**只动 chamber_light**：
+    两路一起切会在"只想关舱灯"的时候把另一个也关掉，而面板上只有一个键，
+    表达不了"关哪一路"。
+    """
+    key, conf = _target(argv)
+    if key is None:
+        _emit({"ok": 0, "msg": "用法: bambu light p1s|p2s [on|off]"})
+        return 2
+
+    want = argv[1].lower() if len(argv) > 1 else ""
+    box, pend = _load_cache()
+    if not box.get(key) or box[key].get("ok") != 1:
+        # 冷启动（刚开机、缓存被清）：老老实实读一次，多花 0.9 秒。
+        box = _stat_box()
+        pend = {}
+
+    now = box[key].get("lid") or "关"
+    mode = want or ("off" if now == "开" else "on")
+    if not _send_only(conf, key, {
+            "system": {"command": "ledctrl", "led_node": "chamber_light",
+                       "led_mode": mode, "led_on_time": 500,
+                       "led_off_time": 500, "loop_times": 0,
+                       "interval_time": 0, "sequence_id": "1"}}):
+        _emit({"ok": 0, "msg": "%s连不上" % NAME[key]})
+        return 1
+
+    box[key]["lid"] = "开" if mode == "on" else "关"
+    box[key]["msg"] = "已发 灯%s" % box[key]["lid"]
+    pend.setdefault(key, {})["lid"] = [box[key]["lid"], time.time()]
+    _save_cache(box, pend)
+    _emit(box)
+    return 0
+
+
+def cmd_pause(argv):
+    """暂停 / 继续。**只在真在打或真暂停时才动作**，其余状态原样返回。
+
+    这条保护比面板上的"连按两次"更管用：空闲时误按，机器收不到任何命令，
+    屏上写「完成，不动作」——比"已发出"诚实。
+
+    输出是**整份状态**（同 `cmd_light`）：面板把 `st` 立刻改成「暂停」，
+    不用等下一轮 10 秒轮询。回执写在这台自己的 `msg` 里，K1 读 P1S 的、
+    K2 读 P2S 的，互不串台。
+
+    回执**下一轮 `stat` 就清掉**（stat 不写 msg）——一句话在屏上挂十分钟，
+    下次看到会以为是刚刚发生的事。
+    """
+    pairs = _targets(argv)
+    if pairs is None:
+        _emit({"ok": 0, "msg": "用法: bambu pause p1s|p2s|both"})
+        return 2
+
+    box, pend = _load_cache()
+    if not box:
+        box = _stat_box()
+
+    plan = []
+    for key, conf in pairs:
+        # 这里**不图省那 0.1 秒**：暂停要判断"现在是打印中还是已暂停"，
+        # 判断错了就是把一台已经停了的机器继续起来。缓存最多 10 秒旧，
+        # 而这一步只多花一次"等报表"（实测 0.88 秒整条链路）。
+        c, p = _open(conf, key)
+        if p is None:
+            c.close()
+            box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
+            continue
+        raw = (p.get("gcode_state") or p.get("state") or "").upper()
+        box[key] = _parse(p)
+        if raw == "RUNNING":
+            plan.append((key, conf, "pause", "暂停"))
+        elif raw == "PAUSE":
+            plan.append((key, conf, "resume", "继续"))
+        else:
+            box[key]["msg"] = "%s%s" % (
+                NAME[key], STATES.get(raw, raw or "空闲"))
+        c.close()
+
+    if not plan:
+        # 一台都没在打：不装填、不发命令。屏上先说实话，别让人等"再按一次"。
+        if len(pairs) > 1:
+            box["msg"] = " · ".join(
+                (box.get(k) or {}).get("msg", NAME[k]) for k, _ in pairs)
+        _save_cache(box, pend)
+        _emit(box)
+        return 0
+
+    # 连按两次的标记按**键**记：K1 是一个动作，按一下就装填一次。
+    if not _arm_ok("both" if len(pairs) > 1 else pairs[0][0]):
+        msg = "60 秒内再按一次"
+        for key, _, _, _ in plan:
+            box.setdefault(key, {})["msg"] = msg
+        _save_cache(box, pend)
+        _emit(box)
+        return 0
+
+    for key, conf, cmd, word in plan:
+        if not _send_only(conf, key,
+                          {"print": {"command": cmd, "sequence_id": "1"}}):
+            box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
+            continue
+        m = box.setdefault(key, {})
+        m["st"] = word
+        m["pt"] = "继续" if word == "暂停" else "暂停"
+        m["msg"] = "已发 %s%s" % (NAME[key], word)
+        pend.setdefault(key, {})["st"] = [word, time.time()]
+    _save_cache(box, pend)
+    _emit(box)
+    return 0
+
+
+def _speed_now(conf):
+    """再连一次读当前的 `spd_lvl`。读不到返回 None。
+
+    `print_speed` 的生效不像灯那样肉眼可见，只能靠回读。读不到的时候
+    **不猜**：回执写 `运动?`（问号 = 发了但没确认），比写"已发 运动"诚实。
+    """
+    c, p = _open(conf, "speed")
+    c.close()
+    if not p:
+        return None
+    return _num(p.get("spd_lvl"), 0)
+
+
+def cmd_speed(argv):
+    """打印速度档。`up` / `down` / 直接给 1–4。
+
+        bambu speed p1s up      升一档（静音→标准→运动→狂暴→静音）
+        bambu speed p1s down    降一档
+        bambu speed p1s 3       直接设到「运动」
+
+    为什么现在给了 up/down：K1/K2 改成「一台一颗」之后，按下留给暂停（那件
+    真会出人命的事），调档就只能靠转。转是有方向的，所以 up/down 比
+    "再按一下升一档"更自然——顺时针变快。
+
+    **不装填两次**：改速度随时可以改回来，代价不对称这条论据在这里不成立。
+
+    输出整份状态（同 `cmd_light`）：`spd_t` 立刻换成新档位，回执写这台
+    自己的 `msg`。**不再回读验证**——那条 `_speed_now` 要多花 0.9 秒，而在
+    旋钮上转一格等 1.8 秒是不能用的；空闲时机器根本不收这条命令，这一层
+    已经在下面挡掉了，回读只是在为"机器收了但不照做"这一种情况付双倍时间。
+    """
+    pairs = _targets(argv)
+    if pairs is None:
+        _emit({"ok": 0, "msg": "用法: bambu speed p1s|p2s|both up|down|1-4"})
+        return 2
+
+    arg = (argv[1].lower() if len(argv) > 1 else "up")
+    want = None
+    if arg not in ("up", "down"):
+        want = _num(arg, 0)
+        if want not in SPEED:
+            _emit({"ok": 0, "msg": "档位只能是 1–4，或者 up / down"})
+            return 2
+
+    box, pend = _load_cache()
+    if not box:
+        box = _stat_box()
+
+    for key, conf in pairs:
+        c, p = _open(conf, key)
+        if p is None:
+            c.close()
+            box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
+            continue
+        box[key] = _parse(p)
+        # **空闲时不发。** 实测（2026-11-21，P1S 在 FINISH 状态连发两次
+        # print_speed 3 / 4，隔 2/4/6 秒各读一次）：`spd_lvl` 一直是 2，
+        # 机器收到了但不改——速度档只在打印中生效，还顺手回一条 HMS。
+        raw = (p.get("gcode_state") or p.get("state") or "").upper()
+        if raw not in ("RUNNING", "PAUSE", "PREPARE"):
+            c.close()
+            box[key]["msg"] = "%s%s" % (
+                NAME[key], STATES.get(raw, raw or "未知"))
+            continue
+        # 升/降档的基数：**自己刚发出去的档优先**（pending 8 秒内），
+        # 机器报表兜底。2026-12-05 实测：P2S 收到 print_speed 4 之后
+        # `spd_lvl` 在报表里滞留着 3 超过 8 秒——拿报表当基数，连按
+        # 四下全是 3→4，屏上"狂暴"卡死不动。和亮度基数"信自己记的"
+        # （lamp.py `_bri_base`）是同一条规矩。
+        mine = (pend.get(key) or {}).get("spd_t")
+        now = None
+        if mine and time.time() - mine[1] <= PENDING_TTL:
+            now = next((k for k, v in SPEED.items() if v == mine[0]), None)
+        if now is None:
+            now = _num(p.get("spd_lvl"), 0) or 2
+        lvl = want if want else ((now % 4 + 1) if arg == "up"
+                                 else ((now - 2) % 4 + 1))
+        c.send({"print": {"command": "print_speed", "param": str(lvl),
+                          "sequence_id": "1"}})
+        time.sleep(0.15)
+        c.close()
+        box[key]["spd"] = lvl
+        box[key]["spd_t"] = SPEED[lvl]
+        box[key]["msg"] = _t("已调") + " %s%s" % (NAME[key], _t(SPEED[lvl]))
+        pend.setdefault(key, {})["spd_t"] = [SPEED[lvl], time.time()]
+        pend[key]["spd"] = [lvl, time.time()]
+    _save_cache(box, pend)
+    _emit(box)
+    return 0
+
+
+USAGE = """bambu —— 拓竹打印机
+
+    bambu stat                       两台状态，一行 JSON
+    bambu light p1s|p2s [on|off]     舱灯；不写方向 = 翻转
+    bambu pause p1s|p2s|both         暂停 / 继续，按机器当前状态反着做
+    bambu speed p1s|p2s|both [up|down|1-4]   1静音 2标准 3运动 4狂暴
+
+light / pause / speed 都输出**整份状态**（和 stat 同形状），外加这台的
+`msg` 回执——面板一次写入就能翻格子 + 写条屏，不用再跟一条 stat。
+"""
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        sys.stdout.write(USAGE)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    try:
+        if cmd == "stat":
+            return cmd_stat(rest)
+        if cmd == "light":
+            return cmd_light(rest)
+        if cmd == "pause":
+            return cmd_pause(rest)
+        if cmd == "speed":
+            return cmd_speed(rest)
+    except (OSError, ValueError) as e:
+        _emit({"ok": 0, "msg": str(e)})
+        return 1
+    sys.stderr.write(USAGE)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

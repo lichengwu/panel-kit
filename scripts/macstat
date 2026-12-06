@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""macstat —— 这台 Mac mini 的系统指标，一行 JSON，给面板用。
+
+为什么要有它
+------------
+面板挂在 Mac 上，但 Companion 的表达式沙箱只会 concat / jsonpath / join，
+不会算百分比、不会读系统。所以"本机现在怎么样"必须有人先算好、压成一份
+扁平 JSON，面板只负责取字段摆格子——和路由器上 `/cgi-bin/netpanel.cgi`
+对 NET 场景做的事完全一样，只不过这次的服务端就在本机。
+
+为什么不用 top / ps
+------------------
+这台机器上 `top` 和 `ps` 在非交互进程里会被系统拒（`operation not
+permitted`），而面板的采集恰好就是非交互进程。所以全部走 Mach 系统调用
+和 statvfs：进程内完成，不 spawn、不依赖任何外部工具，也就不受那层限制。
+
+CPU 怎么算
+----------
+`host_statistics64(HOST_CPU_LOAD_INFO)` 给的是**开机以来的累计 tick**，
+不是瞬时占用。所以必须存上一次的读数做差——这就是 `~/.local/state/macstat/prev`
+存在的原因。差分窗口 = 面板的轮询间隔（5 秒），比 top 的 1 秒更能滤掉毛刺。
+第一次跑没有上次值，就自己采两次（间隔 120ms），代价是那一次慢一点。
+
+输出
+----
+所有百分比都是 0–100 的**整数**（面板要拿它画段条，字符串比较会出错），
+所有速率都是**人读的短串**（`11.2M` / `820K`），因为面板没有单位换算能力。
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+
+# 运行期脚本的模块加载器全仓只有一份（见 scripts/_bootstrap.py 头注）。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _bootstrap  # noqa: E402
+
+
+_t = _bootstrap.load_i18n().t
+
+STATE_DIR = os.path.expanduser("~/.local/state/macstat")
+PREV = os.path.join(STATE_DIR, "prev")
+
+PAGE_SIZE = 16384          # Apple Silicon 上固定 16K
+MACH_HOST_SELF = None
+
+# ----------------------------------------------------------------------
+# Mach：CPU 与内存
+# ----------------------------------------------------------------------
+
+class _HostCpuLoadInfo(ctypes.Structure):
+    _fields_ = [("cpu_ticks", ctypes.c_uint * 4)]
+
+
+class _VmStats64(ctypes.Structure):
+    # host_statistics64(HOST_VM_INFO64) 的布局，字段顺序不能动。
+    _fields_ = [
+        ("free_count", ctypes.c_uint),
+        ("active_count", ctypes.c_uint),
+        ("inactive_count", ctypes.c_uint),
+        ("wire_count", ctypes.c_uint),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint),
+        ("speculative_count", ctypes.c_uint),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint),
+        ("throttled_count", ctypes.c_uint),
+        ("external_page_count", ctypes.c_uint),
+        ("internal_page_count", ctypes.c_uint),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+class _Mach:
+    HOST_CPU_LOAD_INFO = 3
+    HOST_VM_INFO64 = 4
+
+    def __init__(self) -> None:
+        self.lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        self.lib.mach_host_self.restype = ctypes.c_uint
+        self.port = self.lib.mach_host_self()
+
+    def cpu_ticks(self):
+        info = _HostCpuLoadInfo()
+        count = ctypes.c_uint(ctypes.sizeof(info) // ctypes.sizeof(ctypes.c_int))
+        rc = self.lib.host_statistics64(self.port, self.HOST_CPU_LOAD_INFO,
+                                        ctypes.byref(info), ctypes.byref(count))
+        return list(info.cpu_ticks) if rc == 0 else None
+
+    def vm(self):
+        vm = _VmStats64()
+        count = ctypes.c_uint(ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int))
+        rc = self.lib.host_statistics64(self.port, self.HOST_VM_INFO64,
+                                        ctypes.byref(vm), ctypes.byref(count))
+        return vm if rc == 0 else None
+
+
+def _sysctl(name: str, ctype=ctypes.c_uint64):
+    """读一个 sysctl。比 spawn `sysctl` 快一个数量级。"""
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    out = ctype()
+    size = ctypes.c_uint(ctypes.sizeof(out))
+    rc = libc.sysctlbyname(name.encode(), ctypes.byref(out), ctypes.byref(size),
+                           None, 0)
+    return out if rc == 0 else None
+
+
+class _Timeval(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_int64), ("tv_usec", ctypes.c_int32),
+                ("_pad", ctypes.c_int32)]
+
+
+class _XswUsage(ctypes.Structure):
+    """`vm.swapusage` 的结构体。不是字符串——按字符串读会拿到空。"""
+    _fields_ = [("xsu_total", ctypes.c_uint64),
+                ("xsu_avail", ctypes.c_uint64),
+                ("xsu_used", ctypes.c_uint64),
+                ("xsu_pagesize", ctypes.c_uint32),
+                ("xsu_encrypted", ctypes.c_int32)]
+
+
+# ----------------------------------------------------------------------
+# 格式化
+# ----------------------------------------------------------------------
+
+def _bytes(n: float) -> str:
+    """1536 → `1.5K`。面板格子里只能放三个字符，所以 K/M/G 一律一位小数。"""
+    for unit, div in (("T", 1024 ** 4), ("G", 1024 ** 3), ("M", 1024 ** 2)):
+        if n >= div:
+            v = n / div
+            if v >= 100 or abs(v - round(v)) < 0.05:
+                return "%.0f%s" % (round(v), unit)
+            return "%.1f%s" % (v, unit)
+    if n >= 1024:
+        return "%.0fK" % (n / 1024)
+    return "%d" % n
+
+
+def _disk_bytes(n: float) -> str:
+    """磁盘量级：≥10G 取整 G，<10G 留一位小数，更小走 _bytes。
+
+    和 _bytes 的区别只在 G 档的精度。磁盘剩余 53.8G 和 54G 对"要不要
+    清理"是同一个答案，但前者多一个字符，把 K2 ①小字压到 15.5px。
+    内存/流量不走这里——那些量的小数位是有意义的（3.1G vs 3G 差 3%）。
+    """
+    g = 1024 ** 3
+    if n >= 10 * g:
+        return "%.0fG" % round(n / g)
+    return _bytes(n)
+
+
+def _uptime() -> str:
+    """开机时长，**不超过 3 个字符宽**。
+
+    面板的值行是固定 46px、按"3 个汉字"反算出来的（见 widgets/hud.py），
+    这里多给一个字，那一格就会缩到 35px，和旁边三格对不齐。所以宁可
+    只说到天：`1天7时` 换成 `1天`，要知道细的人会去看 uptime 命令。
+    """
+    tv = _sysctl("kern.boottime", _Timeval)
+    if tv is None:
+        return "–"
+    d = int(time.time()) - int(tv.tv_sec)
+    if d < 60:
+        return "%d" % d + _t("秒")
+    if d < 3600:
+        return "%d" % (d // 60) + _t("分")
+    if d < 86400:
+        return "%d" % (d // 3600) + _t("时")
+    return "%d" % (d // 86400) + _t("天")
+
+
+def _swap():
+    """返回 (已用字节, 总字节, 百分比)。"""
+    u = _sysctl("vm.swapusage", _XswUsage)
+    if u is None or not u.xsu_total:
+        return 0, 0, 0
+    pct = int(round(100.0 * u.xsu_used / u.xsu_total))
+    return u.xsu_used, u.xsu_total, pct
+
+
+# ----------------------------------------------------------------------
+# SMC：温度与风扇（用户态，不需要 root）
+# ----------------------------------------------------------------------
+# Apple Silicon temperatures are readable from user space, no root needed.
+# IOServiceOpen must receive the real mach_task_self_ port; passing 0xFFFFFFFF
+# returns kIOReturnExclusiveAccess, which looks like a permission problem but is
+# a bad argument. Temperature keys vary by model; a missing key returns 132
+# (kSMCKeyNotFound) and is skipped. M4 Mac mini: Tp01/05/09/0D (4 P-cores,
+# averaged), Te05/Te0S (E-cores), Tg0D (GPU), F0Ac (fan rpm).
+
+class _SmcVers(ctypes.Structure):
+    _fields_ = [("major", ctypes.c_uint8), ("minor", ctypes.c_uint8),
+                ("build", ctypes.c_uint8), ("reserved", ctypes.c_uint8),
+                ("release", ctypes.c_uint16)]
+
+
+class _SmcPLimit(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint16), ("length", ctypes.c_uint16),
+                ("cpuPLimit", ctypes.c_uint32), ("gpuPLimit", ctypes.c_uint32),
+                ("memPLimit", ctypes.c_uint32)]
+
+
+class _SmcKeyInfo(ctypes.Structure):
+    _fields_ = [("dataSize", ctypes.c_uint32), ("dataType", ctypes.c_uint32),
+                ("dataAttributes", ctypes.c_uint8)]
+
+
+class _SmcKeyData(ctypes.Structure):
+    #: 80 字节定长。字段顺序和大小错一处，读回来就是 0 或
+    #: kIOReturnBadArgument，而且**不会抛异常**——所以逐字段对照公开布局。
+    _fields_ = [("key", ctypes.c_uint32), ("vers", _SmcVers),
+                ("pLimitData", _SmcPLimit), ("keyInfo", _SmcKeyInfo),
+                ("result", ctypes.c_uint8), ("status", ctypes.c_uint8),
+                ("data8", ctypes.c_uint8), ("data32", ctypes.c_uint32),
+                ("bytes", ctypes.c_uint8 * 32)]
+
+
+SMC_INDEX = 2               # KERNEL_INDEX_SMC
+SMC_CMD_KEYINFO = 9         # kSMCGetKeyInfo
+SMC_CMD_READ = 5            # kSMCReadKey
+
+#: 要平均的传感器。P 核 4 个分开报，取平均比取单个稳（单个会在核间迁移时跳）。
+CPU_TEMP_KEYS = ("Tp01", "Tp05", "Tp09", "Tp0D")
+GPU_TEMP_KEYS = ("Tg0D",)
+FAN_KEY = "F0Ac"
+
+
+def _fourcc(s: str) -> int:
+    return (ord(s[0]) << 24) | (ord(s[1]) << 16) | (ord(s[2]) << 8) | ord(s[3])
+
+
+class _Smc:
+    """一条 SMC 连接。用完必须 `close()`，否则下一次 open 可能被拒。"""
+
+    def __init__(self):
+        self.conn = None
+        try:
+            iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+            libc = ctypes.CDLL("/usr/lib/libSystem.dylib")
+            iokit.IOServiceMatching.restype = ctypes.c_void_p
+            iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+            iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+            iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32,
+                                                          ctypes.c_void_p]
+            iokit.IOServiceOpen.restype = ctypes.c_int
+            iokit.IOServiceOpen.argtypes = [ctypes.c_uint32, ctypes.c_uint32,
+                                            ctypes.c_uint32,
+                                            ctypes.POINTER(ctypes.c_uint32)]
+            iokit.IOConnectCallStructMethod.restype = ctypes.c_int
+            iokit.IOConnectCallStructMethod.argtypes = [
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                ctypes.c_size_t, ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t)]
+            self.iokit = iokit
+            svc = iokit.IOServiceGetMatchingService(
+                0, iokit.IOServiceMatching(b"AppleSMC"))
+            if not svc:
+                return
+            task = ctypes.c_uint32.in_dll(libc, "mach_task_self_").value
+            conn = ctypes.c_uint32()
+            if iokit.IOServiceOpen(svc, task, 0, ctypes.byref(conn)) == 0:
+                self.conn = conn.value
+        except (OSError, AttributeError):
+            self.conn = None
+
+    def _call(self, inp):
+        out = _SmcKeyData()
+        size = ctypes.c_size_t(ctypes.sizeof(_SmcKeyData))
+        r = self.iokit.IOConnectCallStructMethod(
+            self.conn, SMC_INDEX, ctypes.byref(inp),
+            ctypes.sizeof(_SmcKeyData), ctypes.byref(out), ctypes.byref(size))
+        return (None, None) if r else (out.result, out)
+
+    def read(self, key: str):
+        """读一个 key，返回浮点。读不到（key 不存在 / 类型不认识）返回 None。"""
+        if not self.conn:
+            return None
+        try:
+            inp = _SmcKeyData()
+            inp.key = _fourcc(key)
+            inp.data8 = SMC_CMD_KEYINFO
+            result, info = self._call(inp)
+            if result or info is None or info.result:
+                return None
+            size, dtype = info.keyInfo.dataSize, info.keyInfo.dataType
+            inp2 = _SmcKeyData()
+            inp2.key = _fourcc(key)
+            inp2.keyInfo.dataSize = size
+            inp2.data8 = SMC_CMD_READ
+            result, out = self._call(inp2)
+            if result or out is None or out.result or not size:
+                return None
+            raw = bytes(out.bytes[:size])
+            if size == 4 and dtype == _fourcc("flt "):
+                return float(ctypes.c_float.from_buffer_copy(raw).value)
+            if size == 2:
+                # sp78：高字节整数、低字节 1/256。
+                return int.from_bytes(raw, "big") / 256.0
+            if size == 1:
+                return float(raw[0])
+            return None
+        except (ValueError, IndexError):
+            return None
+
+    def close(self):
+        if self.conn:
+            try:
+                self.iokit.IOServiceClose(self.conn)
+            except (OSError, AttributeError):
+                pass
+            self.conn = None
+
+
+def _thermal():
+    """(CPU 温度, GPU 温度, 风扇转速)。读不到的项是 None。
+
+    三个值一起取：SMC 连接的开销远大于单次读取，开一次读五个 key
+    比开五次便宜得多。
+    """
+    smc = _Smc()
+    if not smc.conn:
+        return None, None, None
+    try:
+        cpu = [v for v in (smc.read(k) for k in CPU_TEMP_KEYS) if v]
+        gpu = [v for v in (smc.read(k) for k in GPU_TEMP_KEYS) if v]
+        fan = smc.read(FAN_KEY)
+    finally:
+        smc.close()
+    return (round(sum(cpu) / len(cpu)) if cpu else None,
+            round(sum(gpu) / len(gpu)) if gpu else None,
+            int(round(fan)) if fan is not None else None)
+
+
+#: 温度条的量程**不在这里**（v31）。脚本只报 °C，条怎么画是面板的事，
+#: 见 `panel/widgets/spec.py` 的 `TEMP_RANGE`。原先这里有一段
+#: `_temp_pct()` 把温度折算成 0–100 再上屏，于是"30 是冷端、100 是降频点"
+#: 这件事同时写在脚本、场景和注释里三处——改一处，另两处就悄悄过期。
+
+
+# ----------------------------------------------------------------------
+# 网络波形：块字符，和 NET 页同一份算法
+# ----------------------------------------------------------------------
+# The algorithm lives only in panel/core/spark.py. router/netpanel.uc is its
+# ucode mirror (ucode cannot import Python; keep SPARK_* constants in sync by
+# hand). An earlier local linear-normalized version made MAC's sparkline read
+# differently from NET's for the same shape. MAC samples every 5s, one sample per
+# column: spark.COLS columns = a 100s window (NET: 60 samples / 3 per column).
+
+
+
+#: 单个网络采样的上限，字节/秒。这台机器的网口是 10GbE ≈ 1.25GB/s，
+#: 2GB/s 以上一律当成"计数器归零后的假峰值"（见 hist 那段的注释）。
+MAX_RATE_BPS = 2 * 1024 * 1024 * 1024
+
+try:
+    _sparkmod = _bootstrap.load_spark()
+    SPARK_COLS = _sparkmod.COLS
+    _spark = _sparkmod.render
+except Exception as _e:                        # noqa: BLE001
+    # 波形整段消失，但数字还在——比"一份异常把整份输出变成 OFFLINE、
+    # 整页格子一起变灰"好得多（`_save_prev` 那次踩过）。
+    sys.stderr.write("macstat: 波形模块加载失败，spark 字段置空：%r\n" % (_e,))
+    SPARK_COLS = 20
+    _spark = lambda hist: ("", "")             # noqa: E731
+
+
+# ----------------------------------------------------------------------
+# GPU 利用率：直读 IOAccelerator 的 PerformanceStatistics
+# ----------------------------------------------------------------------
+# 不走 `ioreg -c IOAccelerator`：那条命令每次吐 49KB、要 90ms，而这里
+# 10ms 就够，还少一次参数拼装。键名与 iStat Menus 用的是同一套。
+# `Device Utilization %` 是整卡占用，`Renderer`/`Tiler` 是分项——面板只要整卡。
+
+def _gpu_util():
+    try:
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        iokit.IOServiceMatching.restype = ctypes.c_void_p
+        iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+        iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32,
+                                                      ctypes.c_void_p]
+        iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
+        iokit.IORegistryEntryCreateCFProperty.argtypes = [
+            ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p,
+                                                 ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int32,
+                                        ctypes.c_void_p]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        utf8 = 0x08000100
+        kcfnumber_int = 9
+
+        def cfstr(s):
+            return cf.CFStringCreateWithCString(None, s.encode(), utf8)
+
+        svc = iokit.IOServiceGetMatchingService(
+            0, iokit.IOServiceMatching(b"IOAccelerator"))
+        if not svc:
+            return None
+        k = cfstr("PerformanceStatistics")
+        stats = iokit.IORegistryEntryCreateCFProperty(svc, k, None, 0)
+        cf.CFRelease(k)
+        if not stats:
+            return None
+        k = cfstr("Device Utilization %")
+        num = cf.CFDictionaryGetValue(stats, k)
+        cf.CFRelease(k)
+        try:
+            if not num:
+                return None
+            v = ctypes.c_int32()
+            if not cf.CFNumberGetValue(num, kcfnumber_int, ctypes.byref(v)):
+                return None
+            return max(0, min(100, v.value))
+        finally:
+            cf.CFRelease(stats)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _disks():
+    """要盯的卷。
+
+    `n` 是**面板标签用的短名**，不是卷的真实名字：标签带只有 60px / 13px，
+    `BeamDisk` 九个字符塞进去会被压成一条细线。
+
+    为什么不用 `/System/Volumes/Data`：它和 `/` 是同一个 APFS 容器，
+    `df` 报出来的总量和可用量完全一样。两格显示同一个数，占的是格子，
+    赔的是注意力（这一条在 NET 的"出口"页上踩过，见 docs/交互契约-v9.md）。
+    """
+    wanted = [
+        ("/", _t("系统")),
+        ("/Volumes/BeamDisk", "Beam"),
+        ("/Volumes/external", "Ext"),
+        ("/Volumes/home", "Home"),
+    ]
+    out = []
+    for path, short in wanted:
+        if path != "/" and not os.path.ismount(path):
+            continue
+        try:
+            s = os.statvfs(path)
+            total = s.f_blocks * s.f_frsize
+            free = s.f_bavail * s.f_frsize
+            if not total:
+                continue
+            out.append({
+                "n": short,
+                "p": int(round(100.0 * (total - free) / total)),
+                # v47：磁盘量级取整 G。`53.8G` 的 `.8` 对"要不要清理"是噪声，
+                # 却让 K2 ①小字从 17px 压到 15.5px（textfit 实测）。
+                # ≥10G 时整 G 足够判读；<10G 才留一位小数（那时精确度有意义）。
+                # 不走 _bytes()：它给内存/流量用，那些地方一位小数是对的。
+                "f": _disk_bytes(free),
+                "t": _disk_bytes(total),
+                "u": _disk_bytes(total - free),
+            })
+        except OSError:
+            continue
+    return out
+
+
+def _net_bytes():
+    """en0 的累计收发字节。返回 (in, out) 或 None。
+
+    只认 en0（这台机器的万兆口）。别的接口（lo0、awdl0、utun*）加起来
+    会把"本地回环"算成"网络流量"，而面板上那格写的是"这台机器在跟外界
+    换多少数据"。
+    """
+    try:
+        out = subprocess.run(["netstat", "-ib"], capture_output=True, text=True,
+                             timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        f = line.split()
+        # en0 会有多行（Link#/IPv4/IPv6），取带 MAC 的那行（第 4 列是 MAC）
+        if len(f) > 9 and f[0] == "en0" and ":" in f[3]:
+            try:
+                return int(f[6]), int(f[9])
+            except (IndexError, ValueError):
+                continue
+    return None
+
+
+# ----------------------------------------------------------------------
+# 上一次的读数
+# ----------------------------------------------------------------------
+
+def _load_prev():
+    try:
+        with open(PREV) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_prev(data: dict) -> None:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    # 临时文件名带 pid：面板每 5 秒跑一次，和手工调试会撞在同一秒。
+    # 共用 `prev.tmp` 时，先 rename 的那个把文件搬走，后一个就拿到
+    # ENOENT——而它会一路冒到 `main()` 的兜底，整份输出变成
+    # `{"status":"OFFLINE"}`，面板上所有格子一起变灰。写入失败不影响本次
+    # 读数（只是下一次的差分窗口丢了），所以这里吞掉就行。
+    tmp = "%s.%d.tmp" % (PREV, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, PREV)
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------------
+# 主流程
+# ----------------------------------------------------------------------
+
+def collect() -> dict:
+    m = _Mach()
+    now = time.time()
+    prev = _load_prev()
+
+    # --- CPU：没有上次读数就自己采两次（120ms），别让首帧变成"–" ---
+    ticks = m.cpu_ticks()
+    prev_ticks = prev.get("cpu")
+    prev_ts = prev.get("ts")
+    if ticks is None:
+        cpu = cpu_u = cpu_s = 0
+    elif not prev_ticks or (now - (prev_ts or 0)) > 3600:
+        time.sleep(0.12)
+        again = m.cpu_ticks() or ticks
+        cpu, cpu_u, cpu_s = _cpu_pct(ticks, again)
+        ticks, now = again, time.time()
+    else:
+        cpu, cpu_u, cpu_s = _cpu_pct(prev_ticks, ticks)
+
+    # --- 内存 ---
+    vm = m.vm()
+    _mt = _sysctl("hw.memsize")
+    mem_total = int(_mt.value) if _mt is not None else 0
+    if vm is not None and mem_total:
+        # 口径：app 内存 + 不可换出 + 压缩器占用。和"活动监视器"的已用内存
+        # 基本对齐；只算 active 会漏掉压缩，只算 wire 会漏掉普通进程。
+        used = (vm.active_count + vm.wire_count + vm.compressor_page_count) * PAGE_SIZE
+        mem = int(round(100.0 * used / mem_total))
+        mem_used, mem_all = _bytes(used), _bytes(mem_total)
+        # 余量按"可用页"算（free + inactive + speculative）：macOS 会把
+        # inactive 的页随时回收，只报 free 会得到"只剩 80M"这种吓人的假数。
+        avail = (vm.free_count + vm.inactive_count + vm.speculative_count) * PAGE_SIZE
+        mem_free = _bytes(avail)
+    else:
+        mem, mem_used, mem_all, mem_free = 0, "–", "–", "–"
+
+    # --- 网络速率：差分 / 时间差 ---
+    # 除了给人读的 `27K`，还要留一份**字节/秒的原始值**喂波形：波形要按
+    # 自己窗口的最大值归一化，拿字符串是做不了的（面板也没有算术能力）。
+    nb = _net_bytes()
+    dn_s = up_s = "0"
+    din = dout = 0.0
+    if nb and prev.get("net"):
+        dt = now - (prev_ts or now)
+        if 0.5 < dt < 120:
+            din = max(0.0, nb[0] - prev["net"][0]) / dt
+            dout = max(0.0, nb[1] - prev["net"][1]) / dt
+            dn_s, up_s = _bytes(din), _bytes(dout)
+
+    # 20 列（5 秒一条 = 100 秒窗口）。每次 append 一条、只留最后 20 条；
+    # 重启后从头攒，左边补全角空格（补 ▁ 等于说"那会儿零流量"，我们不知道）。
+    #
+    # 进门处体检一次：网卡计数器在睡眠唤醒、接口重连、cable 插拔时会**归零
+    # 再累加**，差分算出来就是一个几 GB/s 的假峰值。归一化按窗口最大值做，
+    # 一个这样的值就把后面二十格全压到最低档——整条波形被一个坏采样杀掉。
+    # 路由器的 netpanel.uc 里有一模一样的过滤（`saneRate`），同一类故障
+    # 在 2026-11-11 那边真实发生过（缓存里躺着一条 7.6GB/s）。
+    _prev_dn = (prev.get("hist_dn") or [0])[-1]
+    _prev_up = (prev.get("hist_up") or [0])[-1]
+    if not (0 <= din <= MAX_RATE_BPS):
+        din = _prev_dn
+    if not (0 <= dout <= MAX_RATE_BPS):
+        dout = _prev_up
+
+    hist_dn = (list(prev.get("hist_dn") or []) + [din])[-SPARK_COLS:]
+    hist_up = (list(prev.get("hist_up") or []) + [dout])[-SPARK_COLS:]
+
+    # --- 进程数（libproc，不 spawn）---
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        procs = libproc.proc_listallpids(None, 0)
+    except OSError:
+        procs = 0
+
+    swp_used, _, swp_pct = _swap()
+    load = os.getloadavg()
+    d = _disks()
+    # 温度与风扇：读不到就给 `–`，不要给 0——0°C 是"传感器坏了"，
+    # `–` 是"这台机器没有这个传感器"，两者不该显示成同一个东西。
+    ct, gt, fan = _thermal()
+    gm = _gpu_util()
+
+    _save_prev({"cpu": ticks, "net": nb or prev.get("net"), "ts": now,
+                "hist_dn": hist_dn, "hist_up": hist_up})
+
+    # 波形是**两排**：`hi` 画在上、`lo` 画在下，合起来 16 档。块字符 1em
+    # 见方，只细不矮做不到，所以高度靠叠两排补回来（见 core/spark.py）。
+    d_hi, d_lo = _spark(hist_dn)
+    u_hi, u_lo = _spark(hist_up)
+
+    out = {
+        # `status` 这个名字是**和另外三个源对齐**的：哨兵和条屏读的都是
+        # `*_raw.status`（net / pve / ha 各自的上游字段），这里跟着叫
+        # status，首页那格"1 项异常"就不用为 MAC 单开一个分支。
+        "status": "OK",
+        "ok": 1,
+        "ts": time.strftime("%H:%M"),
+        "cpu": cpu, "cpu_u": cpu_u, "cpu_s": cpu_s,
+        "mem": mem, "mem_u": mem_used, "mem_t": mem_all, "mem_f": mem_free,
+        "swp": swp_pct, "swp_u": _bytes(swp_used),
+        "l1": "%.1f" % load[0], "l5": "%.1f" % load[1], "l15": "%.1f" % load[2],
+        "dn": dn_s, "up": up_s,
+        "spark_dn": d_lo, "spark_dn_hi": d_hi,
+        "spark_up": u_lo, "spark_up_hi": u_hi,
+        "ct": ct if ct is not None else "–",
+        "gt": gt if gt is not None else "–",
+        # v31：这里**不再**给 `ctp` / `gtp`（温度的条位置）。量程搬到
+        # `panel/widgets/spec.py` 的 `TEMP_RANGE`，面板按 °C 直接算条——
+        # 之前是脚本折算一次、场景再当百分比用，改量程要动两处，
+        # 而"30 是冷端"这件事只写在脚本的注释里。
+        "gm": gm if gm is not None else "–",
+        "fan": fan if fan is not None else "–",
+        "prc": procs,
+        "upt": _uptime(),
+        "nd": len(d),
+    }
+    for i, disk in enumerate(d[:5]):
+        out["d%dn" % i] = disk["n"]
+        out["d%dp" % i] = disk["p"]
+        out["d%df" % i] = disk["f"]
+        out["d%dt" % i] = disk["t"]
+        out["d%du" % i] = disk["u"]
+    # 根卷单独给一份短的：总览页天天用，不该写 `$.d0p`
+    if d:
+        out["dsk"], out["dsk_f"] = d[0]["p"], d[0]["f"]
+        out["dsk_t"], out["dsk_u"] = d[0]["t"], d[0]["u"]
+    return out
+
+
+def _cpu_pct(a, b):
+    """两次 tick 的差 → (总占用%, user%, sys%)。"""
+    d = [y - x for x, y in zip(a, b)]
+    total = sum(d)
+    if total <= 0:
+        return 0, 0, 0
+    user, sys_, idle, _nice = d
+    return (int(round(100.0 * (total - idle) / total)),
+            int(round(100.0 * user / total)),
+            int(round(100.0 * sys_ / total)))
+
+
+def main() -> int:
+    try:
+        data = collect()
+    except Exception as exc:          # 采集失败也要输出合法 JSON
+        print(json.dumps({"status": "OFFLINE", "ok": 0,
+                          "err": str(exc)[:60],
+                          "ts": time.strftime("%H:%M")}, ensure_ascii=False))
+        return 0
+    print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
