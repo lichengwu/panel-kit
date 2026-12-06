@@ -1,15 +1,20 @@
-"""Bambu speed write-path regression: sequence_id must be unique per session.
+"""Bambu speed write-path regression: speed must use the proven _send_only path.
 
-Root cause (2026-12-06): cmd_speed used _open(), which sends pushall with
-sequence_id "1" and then print_speed with sequence_id "1" on the SAME MQTT
-connection. The printer treated the second request as a duplicate and ignored
-it, so P2S speed never changed and the optimistic value was reverted by the
-next stat poll. light/pause were unaffected because they use _send_only (a
-fresh connection with a single request).
+Root cause (2026-12-06, revised after on-device feedback): cmd_speed used
+_open(), which sends pushall and then print_speed on the SAME MQTT connection.
+On P2S the printer reported "MQTT command validation failed" and never applied
+the speed, so the optimistic value was reverted by the next stat poll.
+light/pause were unaffected because they use _send_only (a fresh connection
+with a single request). cmd_speed now uses _send_only too, reading state/level
+from cache like cmd_light.
+
+(An earlier hypothesis — duplicate sequence_id within one session — was
+disproved by the on-device validation error; the fix is the write path, not
+the sequence id.)
 
 This test mocks only the network layer of the real Conn (connect/subscribe/
-wait_report/publish/close); next_seq/send/_open/cmd_speed stay real. It never
-opens a socket, so it is safe to run while a printer is printing.
+wait_report/publish/close); _send_only/cmd_speed stay real. It never opens a
+socket, so it is safe to run while a printer is printing.
 """
 from __future__ import annotations
 
@@ -54,21 +59,17 @@ class TestSpeedSequenceId(unittest.TestCase):
         self.emitted = []
         self.mod._emit = lambda obj: self.emitted.append(obj)
 
-    def test_pushall_and_speed_have_distinct_sequence_ids(self):
+    def test_speed_uses_single_request_send_only(self):
         rc = self.mod.cmd_speed(["p2s", "up"])
         self.assertEqual(rc, 0)
-        ids = []
-        for _topic, payload in self.sent:
-            body = json.loads(payload)
-            for node in body.values():
-                if isinstance(node, dict) and "sequence_id" in node:
-                    ids.append(node["sequence_id"])
-        self.assertEqual(len(ids), 2, "expected pushall + print_speed")
-        self.assertEqual(len(set(ids)), 2,
-                         f"sequence_id reused within one session: {ids}")
-        # the second request must be the speed command
-        last = json.loads(self.sent[-1][1])
-        self.assertEqual(last["print"]["command"], "print_speed")
+        # _send_only = one fresh connection, one request; no pushall on the
+        # same session (that path made P2S report "MQTT command validation
+        # failed" and drop the speed change).
+        self.assertEqual(len(self.sent), 1, f"expected a single request, got {len(self.sent)}")
+        body = json.loads(self.sent[0][1])
+        self.assertEqual(body["print"]["command"], "print_speed")
+        self.assertEqual(body["print"]["param"], "3")
+        self.assertIn("sequence_id", body["print"])
 
     def test_speed_level_advances_from_report(self):
         self.mod.cmd_speed(["p2s", "up"])

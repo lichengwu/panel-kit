@@ -891,39 +891,31 @@ def cmd_speed(argv):
         box = _stat_box()
 
     for key, conf in pairs:
-        c, p = _open(conf, key)
-        if p is None:
-            c.close()
-            box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
+        cur = box.get(key) or {}
+        st = cur.get("st") or ""
+        # 空闲/完成/失败不发（机器不收 print_speed）。状态读缓存（≤10s 旧），
+        # 与 cmd_light 同一条规矩；冷启动上面已 _stat_box 兜底。
+        if st in ("空闲", "完成", "失败", "离线"):
+            box.setdefault(key, {})["msg"] = "%s%s" % (NAME[key], st)
             continue
-        box[key] = _parse(p)
-        # **空闲时不发。** 实测（2026-11-21，P1S 在 FINISH 状态连发两次
-        # print_speed 3 / 4，隔 2/4/6 秒各读一次）：`spd_lvl` 一直是 2，
-        # 机器收到了但不改——速度档只在打印中生效，还顺手回一条 HMS。
-        raw = (p.get("gcode_state") or p.get("state") or "").upper()
-        if raw not in ("RUNNING", "PAUSE", "PREPARE"):
-            c.close()
-            box[key]["msg"] = "%s%s" % (
-                NAME[key], STATES.get(raw, raw or "未知"))
-            continue
-        # 升/降档的基数：**自己刚发出去的档优先**（pending 8 秒内），
-        # 机器报表兜底。2026-12-05 实测：P2S 收到 print_speed 4 之后
-        # `spd_lvl` 在报表里滞留着 3 超过 8 秒——拿报表当基数，连按
-        # 四下全是 3→4，屏上"狂暴"卡死不动。和亮度基数"信自己记的"
-        # （lamp.py `_bri_base`）是同一条规矩。
+        # 升/降档基数：自己刚发出去的档优先（pending 8s 内），缓存报表兜底。
         mine = (pend.get(key) or {}).get("spd_t")
         now = None
         if mine and time.time() - mine[1] <= PENDING_TTL:
             now = next((k for k, v in SPEED.items() if v == mine[0]), None)
         if now is None:
-            now = _num(p.get("spd_lvl"), 0) or 2
+            now = _num(cur.get("spd"), 0) or 2
         lvl = want if want else ((now % 4 + 1) if arg == "up"
                                  else ((now - 2) % 4 + 1))
-        c.send({"print": {"command": "print_speed", "param": str(lvl),
-                          "sequence_id": c.next_seq()}})
-        time.sleep(0.15)
-        c.close()
-        box[key]["spd"] = lvl
+        # 与 light/pause 同一条写路径：_send_only = 新连接、单条请求。
+        # 不走 _open（pushall+命令同连接）：那条路径上 P2S 会报
+        # “MQTT 命令校验失败”，速度不生效。
+        if not _send_only(conf, key,
+                          {"print": {"command": "print_speed",
+                                     "param": str(lvl), "sequence_id": "1"}}):
+            box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
+            continue
+        box.setdefault(key, {})["spd"] = lvl
         box[key]["spd_t"] = SPEED[lvl]
         box[key]["msg"] = _t("已调") + " %s%s" % (NAME[key], _t(SPEED[lvl]))
         pend.setdefault(key, {})["spd_t"] = [SPEED[lvl], time.time()]
