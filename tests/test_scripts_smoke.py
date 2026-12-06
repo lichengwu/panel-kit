@@ -25,6 +25,7 @@ def _run(args, timeout=30):
 
 
 class TestScriptSmoke(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macstat 读 SMC/libSystem，macOS 专属")
     def test_macstat_outputs_json(self):
         r = _run(["scripts/macstat"])
         self.assertEqual(r.returncode, 0, r.stderr[-300:])

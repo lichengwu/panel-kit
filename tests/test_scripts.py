@@ -33,12 +33,19 @@ from panel.deploy import db as deploy  # noqa: E402
 
 class TestShellSyntax(unittest.TestCase):
     def test_every_script_parses(self):
-        """语法错一次就够把面板变砖——所有 .sh 都过一遍 `sh -n`。"""
+        """语法错一次就够把面板变砖——每个 .sh 用它 shebang 声明的解释器过 -n。
+
+        不能一律 `sh -n`：bash 脚本（数组等）在 Linux 的 dash 下必报语法错，
+        而 macOS 的 sh 实为 bash 才碰巧通过。CI 在 Linux 上抓到了这个差异。
+        """
         scripts = sorted(glob.glob(os.path.join(ROOT, "scripts", "*.sh")))
         self.assertTrue(scripts, "scripts/ 下一个 .sh 都没有？")
         for path in scripts:
             with self.subTest(script=os.path.basename(path)):
-                r = subprocess.run(["sh", "-n", path], capture_output=True, text=True)
+                with open(path, encoding="utf-8") as f:
+                    shebang = f.readline().strip()
+                interp = "bash" if shebang.endswith("bash") else "sh"
+                r = subprocess.run([interp, "-n", path], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0,
                                  "%s 语法错误：%s" % (path, r.stderr.strip()))
 

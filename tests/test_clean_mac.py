@@ -344,6 +344,7 @@ class TestCleanWorker(Temp):
         self.assertIn("超时", frame["msg"])
 
 
+@unittest.skipUnless(sys.platform == "darwin", "mac-clean / 前台清理是 macOS 专属")
 class TestCleanRunForeground(Temp):
     """前台只负责起任务：立即返回、不叠加、起不来要说。"""
 
