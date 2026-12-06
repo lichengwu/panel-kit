@@ -38,10 +38,10 @@ dehumidify / stop_humidity / announce。挂一个不存在的 `script.work_mode`
 from __future__ import annotations
 
 from panel.core import expr as E
+from panel.core import site
 from panel.core.actions import Acts
 from panel.core.levels import judge
 from panel.core.scene import Action, PageSpec, Scene, Slot, VarDecl
-from panel.core import site
 from panel.widgets import spec
 
 # ----------------------------------------------------------------------
@@ -91,7 +91,7 @@ PM_TIERS = ((36, "良"), (76, "轻度"), (116, "中度"), (151, "重度"))
 ACK_DELAY_MS = 700
 
 
-def _def(definition_id: str, entities, state: str = None) -> dict:
+def _def(definition_id: str, entities, state: str | None = None) -> dict:
     """HA 模块的**专用**动作（`set_light_on` / `set_switch` / `execute_script`）。
 
     这里**没有** `call_service` 的封装：它不是"能力更全但麻烦一点"，而是
@@ -192,8 +192,7 @@ class Ha(Scene):
     def home_value(self):
         """首页那格：亮着几盏；端点不通就直说"离线"（而不是"0 盏亮"）。"""
         s = r("status", "")
-        return E.raw("(%s) == '离线' ? '离线' : concat(%s, ' 盏亮')"
-                     % (s, r("lights_on")))
+        return E.raw("({}) == '离线' ? '离线' : concat({}, ' 盏亮')".format(s, r("lights_on")))
 
     def home_sub(self):
         return E.cat("门窗 ", r("doors_open"), " 处 · ", r("temp_avg"), "°C")
@@ -284,8 +283,8 @@ class Ha(Scene):
         return Action(
             label=label,
             top=scope,
-            bottom=E.raw("(%s) ? concat(%s, ' 已发出') : '按一下生效'" % (v, v)),
-            state=E.raw("(%s) ? '2' : ''" % v),
+            bottom=E.raw("({}) ? concat({}, ' 已发出') : '按一下生效'".format(v, v)),
+            state=E.raw("({}) ? '2' : ''".format(v)),
             acts=(Acts()
                   .set_var(var, E.var("internal:time_hms"))
                   .raw(_def("execute_script", [script]))
@@ -308,7 +307,7 @@ class Ha(Scene):
                 # 门窗：0 处时主值写"全关"而不是"0"。"0 处"要读一遍才知道
                 # 是好事，"全关"不用读。
                 Slot(spec.reading("门窗",
-                                  E.raw("(%s) <= 0 ? '全关' : %s" % (doors, doors)),
+                                  E.raw("({}) <= 0 ? '全关' : {}".format(doors, doors)),
                                   unit="处", sub=r("doors_name"),
                                   tone=ctx.tone("ha", "doors_open"),
                                   tint=ctx.tint("ha", "doors_open"),
@@ -320,19 +319,18 @@ class Ha(Scene):
                 # PM2.5：数字留主值，判词放标签带右端。"37" 和 "37 良" 是
                 # 两种读法，前者是数、后者是判断，两个都要。
                 Slot(spec.reading("PM2.5", pm,
-                                  unit=E.raw("(%s) == '–' ? '–' : (%s)" % (
+                                  unit=E.raw("({}) == '–' ? '–' : ({})".format(
                                       pm, judge(pm, PM_TIERS, "优"))),
                                   sub=E.cat("滤芯 ", r("filter"), "%"),
                                   tone=ctx.tone("ha", "pm25"),
                                   tint=ctx.tint("ha", "pm25"),
                                   metric="ha.pm25")),
                 Slot(spec.reading("净化器",
-                                  E.raw("(%s) == 1 ? concat(%s, '%%') : '关'"
-                                        % (r("pur_on"), r("pur_pct"))),
-                                  unit=E.raw("(%s) == 1 ? '开' : ''" % r("pur_on")),
+                                  E.raw("({}) == 1 ? concat({}, '%') : '关'".format(r("pur_on"), r("pur_pct"))),
+                                  unit=E.raw("({}) == 1 ? '开' : ''".format(r("pur_on"))),
                                   sub=r("pur_mode"))),
                 Slot(spec.reading("空调",
-                                  E.raw("(%s) == 1 ? '开着' : '关着'" % r("ac_any")),
+                                  E.raw("({}) == 1 ? '开着' : '关着'".format(r("ac_any"))),
                                   sub=E.cat(r("ac1"), " / ", r("ac2")))),
                 Slot(spec.reading("有人", r("person"), sub="人体存在")),
                 Slot(spec.reading("窗帘", r("curtain"), sub="开合度")),

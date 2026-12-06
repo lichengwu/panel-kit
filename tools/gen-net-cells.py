@@ -36,9 +36,9 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from panel.core.status import Status                     # noqa: E402
-from panel.preview import _layer_html                    # noqa: E402
-from panel.widgets import spec                           # noqa: E402
+from panel.core.status import Status  # noqa: E402
+from panel.preview import _layer_html  # noqa: E402
+from panel.widgets import spec  # noqa: E402
 
 OUT_HTML = "/tmp/netsrc.html"
 CELL = 112
@@ -47,7 +47,8 @@ SCALE = 3          # 3 倍：一个格子在屏幕上 336px，够看清 13px 标
 #: 路由地址。和 `panel.core.status._router()` 的兜底一致；只给样张用，
 #: 真运行走 `instances` 表里的连接配置。
 from panel.core import site as _site  # noqa: E402
-ROUTER = os.environ.get("ROUTER", "http://" + (_site.get("router.host") or ""))
+
+ROUTER = os.environ.get("ROUTER", "http://" + str(_site.get("router.host") or ""))
 FEED = "/cgi-bin/netpanel.cgi"
 
 
@@ -93,31 +94,31 @@ def cases(d: dict) -> list:
 
     return [
         # 第一排：通不通 → 累不累 → 出网 → 出国
-        dict(label="WAN", value=g("wan_state", "–"), sub=g("wan_ip", "–"),
-             tone=tone("wan_state"), tint=st.tint("net", "wan_state")),
-        dict(label="CPU", unit=unit("cpu"), value=g("cpu", "–"), mode="bar",
-             bar=bar(g("cpu", 0)), tone=tone("cpu"), tint=st.tint("net", "cpu")),
-        dict(label="公网 ↓", unit="b/s", value=g("down", "–"), mode="spark",
-             spark=g("spark_dn", ""), spark_hi=g("spark_dn_hi", ""), tone="rx"),
-        dict(label="公网 ↑", unit="b/s", value=g("up", "–"), mode="spark",
-             spark=g("spark_up", ""), spark_hi=g("spark_up_hi", ""), tone="tx"),
-        dict(label="GitHub", unit=unit("lat_gh", "ms"), value=g("lat_gh", "—"),
-             sub="%s%% 丢包" % g("loss_gh", "–"),
-             tone=tone("lat_gh"), tint=st.tint("net", "lat_gh")),
+        {"label": "WAN", "value": g("wan_state", "–"), "sub": g("wan_ip", "–"),
+             "tone": tone("wan_state"), "tint": st.tint("net", "wan_state")},
+        {"label": "CPU", "unit": unit("cpu"), "value": g("cpu", "–"), "mode": "bar",
+             "bar": bar(g("cpu", 0)), "tone": tone("cpu"), "tint": st.tint("net", "cpu")},
+        {"label": "公网 ↓", "unit": "b/s", "value": g("down", "–"), "mode": "spark",
+             "spark": g("spark_dn", ""), "spark_hi": g("spark_dn_hi", ""), "tone": "rx"},
+        {"label": "公网 ↑", "unit": "b/s", "value": g("up", "–"), "mode": "spark",
+             "spark": g("spark_up", ""), "spark_hi": g("spark_up_hi", ""), "tone": "tx"},
+        {"label": "GitHub", "unit": unit("lat_gh", "ms"), "value": g("lat_gh", "—"),
+             "sub": "{}% 丢包".format(g("loss_gh", "–")),
+             "tone": tone("lat_gh"), "tint": st.tint("net", "lat_gh")},
         # 第二排：连接表 → 热量 → 家里
-        dict(label="连接", unit=unit("conns_pct", "条"), value=g("conns", "–"),
-             mode="bar", bar=bar(g("conns_pct", 0)),
-             tone=tone("conns_pct"), tint=st.tint("net", "conns_pct")),
-        dict(label="温度", unit=unit("temp", "°C"), value=g("temp", "–"), mode="bar",
-             bar=bar(g("temp", 0), *spec.TEMP_RANGE),
-             tone=tone("temp"), tint=st.tint("net", "temp")),
-        dict(label="内网", unit="b/s", value=g("lan_down", "–"), mode="spark",
-             spark=g("lan_dn", ""), spark_hi=g("lan_dn_hi", ""), tone="rx"),
-        dict(label="内网延迟", unit=unit("lat_lan", "ms"), value=g("lat_lan", "—"),
-             sub="%s%% 丢包" % g("loss_lan", "–"),
-             tone=tone("lat_lan"), tint=st.tint("net", "lat_lan")),
-        dict(label="主机", unit="台", value=g("hosts", "–"),
-             sub="租约 %s" % g("leases", "–")),
+        {"label": "连接", "unit": unit("conns_pct", "条"), "value": g("conns", "–"),
+             "mode": "bar", "bar": bar(g("conns_pct", 0)),
+             "tone": tone("conns_pct"), "tint": st.tint("net", "conns_pct")},
+        {"label": "温度", "unit": unit("temp", "°C"), "value": g("temp", "–"), "mode": "bar",
+             "bar": bar(g("temp", 0), *spec.TEMP_RANGE),
+             "tone": tone("temp"), "tint": st.tint("net", "temp")},
+        {"label": "内网", "unit": "b/s", "value": g("lan_down", "–"), "mode": "spark",
+             "spark": g("lan_dn", ""), "spark_hi": g("lan_dn_hi", ""), "tone": "rx"},
+        {"label": "内网延迟", "unit": unit("lat_lan", "ms"), "value": g("lat_lan", "—"),
+             "sub": "{}% 丢包".format(g("loss_lan", "–")),
+             "tone": tone("lat_lan"), "tint": st.tint("net", "lat_lan")},
+        {"label": "主机", "unit": "台", "value": g("hosts", "–"),
+             "sub": "租约 {}".format(g("leases", "–"))},
     ]
 
 
@@ -142,13 +143,13 @@ def check(cases: list) -> None:
         def dot(self, *a):
             return "ok"
 
-    real = [(s.widget.label, s.widget.mode) for s in NET.page(_Ctx()).cells]
+    real = [(s.widget.label, s.widget.mode) for s in NET.page(_Ctx()).slots()]
     mine = [(c.get("label", ""), c.get("mode", "read")) for c in cases]
     if real != mine:
         for i, (a, b) in enumerate(zip(real, mine), 1):
             if a != b:
-                raise SystemExit("样张第 %d 格对不上：真页面 %s，样张 %s" % (i, a, b))
-        raise SystemExit("格数对不上：真页面 %d，样张 %d" % (len(real), len(mine)))
+                raise SystemExit("样张第 %d 格对不上：真页面 %s，样张 %s" % (i, a, b))  # noqa: UP031
+        raise SystemExit("格数对不上：真页面 %d，样张 %d" % (len(real), len(mine)))  # noqa: UP031
 
 
 def cell_html(kw: dict, t) -> str:
@@ -158,13 +159,13 @@ def cell_html(kw: dict, t) -> str:
               if l.get("type") != "canvas"]
     inner = "".join(_layer_html(l, (w, h)) for l in layers)
     note = kw.get("sub") or (kw.get("bar") or "").replace("\u3000", "·") or ""
-    return ('<figure><div class="cell" style="width:%dpx;height:%dpx">%s</div>'
+    return ('<figure><div class="cell" style="width:%dpx;height:%dpx">%s</div>'  # noqa: UP031
             '<figcaption>%s%s</figcaption></figure>'
             % (w, h, inner, kw.get("label", ""),
                (" · " + note) if note else ""))
 
 
-HEAD = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+HEAD = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">  # noqa: UP031
 <title>NET 页十格 · v45</title><style>
 body{margin:0;padding:28px 30px 24px;background:#0b0e13;color:#c9d1d9;
      font:13px/1.55 -apple-system,'PingFang SC',sans-serif}
@@ -193,16 +194,15 @@ def main() -> int:
 （CPU / 温度），第 3-5 列上排<b>看外面</b>（公网一对 + GitHub）、下排<b>看家里</b>
 （内网 + 内网延迟 + 主机）。内网只有一个数、不带箭头——所有 LAN 口求和的口径下
 上下行必然相等，那是同一批字节的两个视角。</p>
-<p class="sep">数据取于 %s · 公网取 pppoe-wan 网口差分（和路由器后台同源），
+<p class="sep">数据取于 {} · 公网取 pppoe-wan 网口差分（和路由器后台同源），
 内网是 LAN 物理口求和减去公网那一份（桥的计数器不计转发帧，见 docs §5.20）</p>
-<div class="row">%s</div>
-<div class="row">%s</div>
-</body></html>""" % (d.get("ts", "–"), rows[0], rows[1])
+<div class="row">{}</div>
+<div class="row">{}</div>
+</body></html>""".format(d.get("ts", "–"), rows[0], rows[1])
 
     open(OUT_HTML, "w", encoding="utf-8").write(html)
     print("ok", OUT_HTML, len(html), "bytes")
-    print("  ts=%s WAN %s 公网 %s/%s 内网 %s GitHub %sms 内网 %sms CPU %s%% 温 %s°C 连 %s"
-          % (d.get("ts"), d.get("wan_state"), d.get("down"), d.get("up"),
+    print("  ts={} WAN {} 公网 {}/{} 内网 {} GitHub {}ms 内网 {}ms CPU {}% 温 {}°C 连 {}".format(d.get("ts"), d.get("wan_state"), d.get("down"), d.get("up"),
              d.get("lan_down"), d.get("lat_gh"),
              d.get("lat_lan"), d.get("cpu"), d.get("temp"), d.get("conns")))
     return 0

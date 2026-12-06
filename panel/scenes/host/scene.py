@@ -174,9 +174,10 @@ LAMP_MODE = "lamp_mode"
 #: 是那个脚本。这里只是借来生成条屏上的色名（八选一），两边不同步的话
 #: 屏上会写着一个颜色、灯上亮着另一个，而且谁都不会报错。
 def _palette():
-    import importlib.util                                    # 局部导入：只有这里用
+    import importlib.util  # 局部导入：只有这里用
     path = os.path.join(REPO_ROOT, "scripts", "lamp.py")
     spec = importlib.util.spec_from_file_location("n4_lamp_script", path)
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.PALETTE
@@ -220,8 +221,8 @@ def _name() -> E.Expr:
     """
     expr = "'自定义'"
     for name, hexv in reversed(PALETTE):
-        expr = "((%s) == '#%s' ? '%s' : %s)" % (_COLOR, hexv, name, expr)
-    return E.raw("((%s) == 'SingleColor' ? %s : '动态')" % (_EFFECT, expr))
+        expr = "(({}) == '#{}' ? '{}' : {})".format(_COLOR, hexv, name, expr)
+    return E.raw("(({}) == 'SingleColor' ? {} : '动态')".format(_EFFECT, expr))
 
 
 def meter(ctx, key: str, label: str, value, unit: str = "%") -> Slot:
@@ -309,8 +310,7 @@ class Host(Scene):
         `status` 由 `macstat` 自己给（OK / STALE / OFFLINE），这里只读。
         """
         s = r("status", "OFFLINE")
-        return E.raw("(%s) == 'OFFLINE' ? '离线' : concat(%s, '%% CPU')"
-                     % (s, r("cpu", "–")))
+        return E.raw("({}) == 'OFFLINE' ? '离线' : concat({}, '% CPU')".format(s, r("cpu", "–")))
 
     def home_sub(self):
         """副行：内存 + 交换（这台机器内存一直紧，交换长期 85% 以上）。"""
@@ -426,27 +426,26 @@ class Host(Scene):
         """
         def run(*args: str, timeout: int = 4000) -> Acts:
             """一条 exec。`timeout` 给足：脚本里最多两次本机 HTTP。"""
-            return Acts().exec_cmd("%s %s" % (LAMP_CMD, " ".join(args)),
+            return Acts().exec_cmd("{} {}".format(LAMP_CMD, " ".join(args)),
                                    cwd=REPO_ROOT, timeout_ms=timeout)
 
         return Action(
             label="桌灯",
             # ① 档位。这是"我现在转旋钮会改什么"的答案，必须常驻——
             #    否则人转到颜色上还以为在调亮度。
-            top=E.raw("(%s) == 'col' ? '桌面灯·配色' : '桌面灯·亮度'" % _mode()),
+            top=E.raw("({}) == 'col' ? '桌面灯·配色' : '桌面灯·亮度'".format(_mode())),
             # ② 开着给当前档的值：亮度档是百分比，配色档是色名（从设备读，
             #    见 `_name()`）。关着就直说「关」，模块还没读到（unknown /
             #    "-"）时说「–」——**不猜**。
             big=E.raw(
-                "(%s) == 'on' ? ((%s) == 'col' ? %s : concat(%s, '%%')) "
-                ": ((%s) == 'off' ? '关' : '–')"
-                % (_POWER, _mode(), _name(), _PCT, _POWER)),
+                "({}) == 'on' ? (({}) == 'col' ? {} : concat({}, '%')) "
+                ": (({}) == 'off' ? '关' : '–')".format(_POWER, _mode(), _name(), _PCT, _POWER)),
             # ③ 双击是这块屏上唯一一个"没有物理提示"的手势，只能靠这行
             #    教。所以它写的是双击，不是转（转由②自己证明）。
             #    为什么不是"长按"：N4 固件把 down/up 一起发（实测 held≈10ms），
             #    长按在协议层不存在，见 scripts/lamp.py 头注。
-            bottom=E.raw("(%s) == 'col' ? '双击回亮度' : '双击换配色'" % _mode()),
-            state=E.raw("(%s) == 'on' ? '1' : ''" % _POWER),
+            bottom=E.raw("({}) == 'col' ? '双击回亮度' : '双击换配色'".format(_mode())),
+            state=E.raw("({}) == 'on' ? '1' : ''".format(_POWER)),
             fit="100%",
             # 按下只记时刻；松手判断单击/双击；条屏直接开关。
             acts=run("down"),
@@ -527,7 +526,7 @@ class Host(Scene):
         # 任务在跑（ok == '3'）就显示进度，否则显示磁盘状态。
         # 判据用 `ok` 而不是 `state`：`ok` 是 act.py 唯一保证的字段，
         # 三种取值（1/0/3）本身就是"成/败/进行中"的完整状态机。
-        running = E.raw("(%s) == '3'" % t("ok"))
+        running = E.raw("({}) == '3'".format(t("ok")))
         # 清完那次的结果，只在 ok==1 且带 items 时出现。
         # **文案要卡在 142px（小字可用宽度）以内**：这个模板的实测值
         # `已删66项·省133MB` 是 143.4px，超一格就换行；去掉「已」到 127.4px
@@ -537,11 +536,9 @@ class Host(Scene):
         done_line = E.cat("删", t("items"), "项·省", t("freed"))
 
         top = E.raw(
-            "(%s) ? %s : ((%s) ? %s : %s)"
-            % (running,                                      # 在跑？
+            "({}) ? {} : (({}) ? {} : {})".format(running,                                      # 在跑？
                t("msg"),                                     #   是 → 进度
-               E.raw("(%s) == '1' && length(%s) > 0"
-                     % (t("ok"), t("items"))),               # 刚清完？
+               E.raw("({}) == '1' && length({}) > 0".format(t("ok"), t("items"))),               # 刚清完？
                done_line,                                    #   是 → 结果
                # 平时：`余54G·总228G`。两个方向词把歧义钉死：
                # 「余」=还能往里存多少，「总」=盘一共多大。
@@ -584,7 +581,7 @@ class Host(Scene):
             # 一下 = 一次真清（`mac-clean` 的六个 SAFE 档，参数写死在 act.py
             # 里，屏上不暴露）。这里只给脚本名：改档位、改超时都在 act.py，
             # **屏上不留第二份参数**——两份迟早对不上。
-            acts=Acts().exec_cmd("%s clean run" % ACT, cwd=REPO_ROOT,
+            acts=Acts().exec_cmd("{} clean run".format(ACT), cwd=REPO_ROOT,
                                  timeout_ms=20000, into=RAW_CLEAN),
         )
 

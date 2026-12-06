@@ -16,7 +16,7 @@ v9 重构改的就是导航（K4 从"开场景列表"变成"向上一层"、跨�
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional  # noqa: UP035
 
 from .build import Panel
 
@@ -24,7 +24,7 @@ from .build import Panel
 SLOTS = (("down", "按下"), ("rotate_left", "左转"), ("rotate_right", "右转"))
 
 
-def _flatten(acts) -> List[dict]:
+def _flatten(acts) -> list[dict]:
     out = []
     for a in acts or []:
         if a.get("definitionId") == "action_group":
@@ -34,7 +34,7 @@ def _flatten(acts) -> List[dict]:
     return out
 
 
-def _describe(act: dict, names: Dict[int, str]) -> str:
+def _describe(act: dict, names: dict[int, str]) -> str:
     """一个动作，用一句人话说清楚。"""
     d = act.get("definitionId")
     opts = act.get("options") or {}
@@ -47,18 +47,18 @@ def _describe(act: dict, names: Dict[int, str]) -> str:
         page = pick("page")
         spec = opts.get("page") or {}
         if isinstance(spec, dict) and spec.get("isExpression"):
-            return "→⟨%s⟩" % page
-        return "→ p%s %s" % (page, names.get(page, "?"))
+            return "→⟨{}⟩".format(page)
+        return "→ p{} {}".format(page, names.get(page, "?"))  # pyright: ignore[reportCallIssue,reportArgumentType]
     if d == "custom_variable_set_value":
-        return "写 %s" % pick("name")
+        return "写 {}".format(pick("name"))
     if d == "set_brightness":
         return "背光"
     if d == "get":
-        return "取 %s" % str(pick("url"))[:28]
+        return "取 {}".format(str(pick("url"))[:28])
     if d == "delay":
-        return "等 %sms" % pick("delay")
+        return "等 {}ms".format(pick("delay"))
     if d in ("execute_script", "set_light_on", "set_switch"):
-        return "执行 %s" % d
+        return "执行 {}".format(d)
     if d == "exec":
         return "跑命令"
     if d == "app_restart":
@@ -76,7 +76,7 @@ def matrix(panel: Panel) -> str:
         cells = [(row, col, cid) for (row, col), cid in s.slots.items()]
         # 旋钮在 row 3；按列号排，col 0..3 = K1..K4
         knobs = sorted([c for c in cells if c[0] == 3], key=lambda x: x[1])
-        row_out = ["p%-3d %-14s" % (page, s.name)]
+        row_out = ["p%-3d %-14s" % (page, s.name)]  # noqa: UP031
         for _, col, cid in knobs:
             body = (panel.controls[cid].to_companion()
                     if cid in panel.controls else {})
@@ -84,8 +84,8 @@ def matrix(panel: Panel) -> str:
             bits = []
             for key, _ in SLOTS:
                 for a in _flatten(sets.get(key)):
-                    bits.append("%s%s" % ("" if not bits else "/", _describe(a, names)))
-            row_out.append("K%d %s" % (col + 1, "; ".join(bits) or "—"))
+                    bits.append("{}{}".format("" if not bits else "/", _describe(a, names)))
+            row_out.append("K%d %s" % (col + 1, "; ".join(bits) or "—"))  # noqa: UP031
         rows.append(" | ".join(row_out))
 
     head = ("导航矩阵（每页四个旋钮按下/左转/右转的去向）\n"

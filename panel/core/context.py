@@ -65,7 +65,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Dict, List, Optional  # noqa: UP035
 
 # Layering exception, made explicit: this module turns scene hooks into
 # controls, so it must know the HUD strip and the knob. It is the ONLY kernel
@@ -88,8 +87,8 @@ REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 #: 首页在控件命名里的"场景名"。它不是真场景（页号簿里没有它），
 #: 但控件 id 需要一个前缀，沿用同名让日志可读。
-from .pagebook import HOME_ID as HOME_SCENE  # noqa: E402
-from .pagebook import SETTINGS_ID  # noqa: E402
+from .pagebook import HOME_ID as HOME_SCENE
+from .pagebook import SETTINGS_ID
 
 #: 全局变量名。集中在这里，避免各处字符串拼错——这类错不会报错，
 #: 只会让某个格子永远显示默认值。
@@ -150,7 +149,7 @@ def ctrl_id(scene: str, fp: str, slot: str) -> str:
     这是"连续排页号"（`pagebook.py`）的直接结果——页号只活在 `pages` 表里，
     控件 id 里留一个永远等于 0 的页码只会让日志更难读。
     """
-    return "bank:g.{}.{}.{}.{}".format(STAMP, scene, fp, slot)
+    return f"bank:g.{STAMP}.{scene}.{fp}.{slot}"
 
 
 def shared_id(slot: str) -> str:
@@ -165,7 +164,7 @@ def shared_id(slot: str) -> str:
     所以现在 K3 走 `cid(scene, "k3")`，一页一份。这里只保留一条"万一
     有人不传 cid"的退路，别再往里挂会被变量驱动的内容。
     """
-    return "bank:g.{}.shared.{}".format(STAMP, slot)
+    return f"bank:g.{STAMP}.shared.{slot}"
 
 
 def _with_idle(big, label: str):
@@ -181,7 +180,7 @@ def _with_idle(big, label: str):
     靠优先级"恰好算对"的表达式，下一次改中间那段就会反过来。
     """
     if isinstance(big, E.Expr):
-        return E.raw("({}) || {}".format(big, E.s(label)))
+        return E.raw(f"({big}) || {E.s(label)}")
     return big or label
 
 
@@ -298,7 +297,7 @@ class BuildContext:
         会先起一个（读旧库）、再被脚本杀掉重启，多一次黑屏。
         """
         nxt = counterpart(self.theme)
-        return Acts().exec_cmd("./scripts/set-theme.sh {} --detach".format(nxt.id),
+        return Acts().exec_cmd(f"./scripts/set-theme.sh {nxt.id} --detach",
                                cwd=REPO_ROOT, timeout_ms=10000)
 
     # --- 旋钮 ---------------------------------------------------------
@@ -415,7 +414,7 @@ class BuildContext:
                 .set_brightness(E.raw("(%s) * %d" % (bri, BRI_STEP_PCT))))  # noqa: UP031
 
         next_mode = E.raw(
-            "(({}) + 1) % 3 == 0 && ({}) == 1 ? 1 : (({}) + 1) % 3".format(mode, E.var(V_NIGHT), mode))
+            f"(({mode}) + 1) % 3 == 0 && ({E.var(V_NIGHT)}) == 1 ? 1 : (({mode}) + 1) % 3")
         down = (Acts()
                 .set_var(V_BRI_MODE, next_mode)
                 # 切进手动时把档位对齐到自动亮度；其余情况不动档位。
@@ -530,14 +529,14 @@ class BuildContext:
             # 自动时把依据（lux）跟在数字后面：同样是 72%，"屋里 318lx"和
             # "屋里 20lx" 是两回事，后者读的人会知道该去看看传感器。
             top=E.raw(
-                "({}) == 0 && ({}) == 0 "
-                "? concat({}, '% · ', {}, 'lx') "
-                ": concat({}, '%')".format(mode, E.var(V_NIGHT), pct, E.var(V_LUX), pct)),
+                f"({mode}) == 0 && ({E.var(V_NIGHT)}) == 0 "
+                f"? concat({pct}, '% · ', {E.var(V_LUX)}, 'lx') "
+                f": concat({pct}, '%')"),
             big=E.raw(
-                "({}) == 0 ? '自动' : (({}) == 1 ? '手动' : '关屏')".format(mode, mode)),
+                f"({mode}) == 0 ? '自动' : (({mode}) == 1 ? '手动' : '关屏')"),
             bottom=E.raw(
-                "({}) == 2 ? '按一下唤醒' "
-                ": (({}) == 1 ? '按一下关屏' : '按一下手动')".format(mode, mode)),
+                f"({mode}) == 2 ? '按一下唤醒' "
+                f": (({mode}) == 1 ? '按一下关屏' : '按一下手动')"),
             # 三档都是两个汉字，同一个字号，换挡时不跳。
             fit="关屏",
             tone="fg",
