@@ -29,16 +29,15 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from panel.core.status import Status  # noqa: E402
-from panel.preview import _layer_html  # noqa: E402
-from panel.widgets import spec  # noqa: E402
+from panel.core.status import Status
+from panel.preview import _layer_html
+from panel.widgets import spec
 
 OUT_HTML = "/tmp/netsrc.html"
 CELL = 112
@@ -46,7 +45,7 @@ SCALE = 3          # 3 倍：一个格子在屏幕上 336px，够看清 13px 标
 
 #: 路由地址。和 `panel.core.status._router()` 的兜底一致；只给样张用，
 #: 真运行走 `instances` 表里的连接配置。
-from panel.core import site as _site  # noqa: E402
+from panel.core import site as _site
 
 ROUTER = os.environ.get("ROUTER", "http://" + str(_site.get("router.host") or ""))
 FEED = "/cgi-bin/netpanel.cgi"
@@ -165,7 +164,7 @@ def cell_html(kw: dict, t) -> str:
                (" · " + note) if note else ""))
 
 
-HEAD = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">  # noqa: UP031
+HEAD = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>NET 页十格 · v45</title><style>
 body{margin:0;padding:28px 30px 24px;background:#0b0e13;color:#c9d1d9;
      font:13px/1.55 -apple-system,'PingFang SC',sans-serif}
@@ -177,7 +176,7 @@ figcaption{margin-top:6px;font-size:11px;color:#6e7681}
 .cell{position:relative;overflow:hidden;border-radius:11px}
 .sep{color:#484f58;font-size:11.5px;margin:0 0 10px;letter-spacing:.04em}
 </style></head><body>
-""" % (CELL * SCALE)
+""" % (CELL * SCALE)  # noqa: UP031
 
 
 def main() -> int:
@@ -200,7 +199,7 @@ def main() -> int:
 <div class="row">{}</div>
 </body></html>""".format(d.get("ts", "–"), rows[0], rows[1])
 
-    open(OUT_HTML, "w", encoding="utf-8").write(html)
+    open(OUT_HTML, "w", encoding="utf-8").write(html)  # noqa: SIM115
     print("ok", OUT_HTML, len(html), "bytes")
     print("  ts={} WAN {} 公网 {}/{} 内网 {} GitHub {}ms 内网 {}ms CPU {}% 温 {}°C 连 {}".format(d.get("ts"), d.get("wan_state"), d.get("down"), d.get("up"),
              d.get("lan_down"), d.get("lat_gh"),
