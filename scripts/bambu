@@ -276,6 +276,15 @@ class Conn:
         self.sock = None
         self._buf = b""
         self._pid = 0
+        self._seq = 0
+
+    def next_seq(self) -> str:
+        """Per-connection request id. MUST be unique within one session:
+        pushall and the following command share a connection, and reusing
+        sequence_id made the printer treat the command as a duplicate and
+        ignore it (P2S speed never took effect)."""
+        self._seq += 1
+        return str(self._seq)
 
     # --- 连接 ---------------------------------------------------------
     def connect(self, timeout: float = 5.0) -> bool:
@@ -425,7 +434,7 @@ def _open(conf, key: str, want_report: bool = True):
     if not c.subscribe("device/%s/report" % c.sn):
         c.close()
         return c, None
-    c.send({"pushing": {"command": "pushall", "sequence_id": "1"}})
+    c.send({"pushing": {"command": "pushall", "sequence_id": c.next_seq()}})
     p = c.wait_report() if want_report else None
     return c, p
 
@@ -911,7 +920,7 @@ def cmd_speed(argv):
         lvl = want if want else ((now % 4 + 1) if arg == "up"
                                  else ((now - 2) % 4 + 1))
         c.send({"print": {"command": "print_speed", "param": str(lvl),
-                          "sequence_id": "1"}})
+                          "sequence_id": c.next_seq()}})
         time.sleep(0.15)
         c.close()
         box[key]["spd"] = lvl
