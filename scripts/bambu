@@ -949,8 +949,8 @@ def cmd_speed(argv):
                                  else ((now - 2) % 4 + 1))
         # 与官方 SDK（bambulabs_api set_print_speed_lvl）报文完全一致：
         # {"print":{"command":"print_speed","param":"<1-4>"}}，param 字符串、
-        # **不带 sequence_id**（print_speed 的 schema 不接受它，带了会
-        # 报“MQTT 命令校验失败”；pause/light 的 schema 才允许 sequence_id）。
+        # 不带 sequence_id。注意：报文正确仍可能被拒——云绑定固件校验
+        # 第三方写命令，需打印机开开发者模式（见 docs/场景设计-BAMBU.md）。
         if not _send_only(conf, key,
                           {"print": {"command": "print_speed",
                                      "param": str(lvl)}}):
@@ -965,7 +965,9 @@ def cmd_speed(argv):
         box.setdefault(key, {})["spd"] = lvl
         box[key]["spd_t"] = SPEED[lvl]
         if actual is not None and actual != lvl:
-            box[key]["msg"] = "%s未生效(%s)" % (NAME[key], _t(SPEED[lvl]))
+            # 写被拒最常见原因：打印机未开开发者模式——云绑定固件会对
+            # 第三方 MQTT 写命令做加密校验（err 84033543）。回执直接提示。
+            box[key]["msg"] = "%s未生效·查开发者模式" % NAME[key]
         else:
             box[key]["msg"] = _t("已调") + " %s%s" % (NAME[key], _t(SPEED[lvl]))
         pend.setdefault(key, {})["spd_t"] = [SPEED[lvl], time.time()]
