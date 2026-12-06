@@ -2,7 +2,10 @@ name: tests
 on: [push, pull_request]
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # 钉 24.04：ubuntu-latest 已滚到 26.04，而 actions/python-versions 没有
+    # 3.9 的 26.04 构建（setup-python 报 version not found）。项目声明支持 3.9，
+    # 所以钉一个仍有 3.9 构建的 LTS，而不是砍掉 3.9 矩阵。
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python: ["3.9", "3.12"]
