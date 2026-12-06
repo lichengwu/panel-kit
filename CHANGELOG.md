@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0 (2026-12-06)
+
+- BAMBU v69 cloud-mode read-only rich dashboard: speed merged read-only into the
+  status+progress cell; row = remaining+layer / temp actual+target / humidity+AMS /
+  HMS+WiFi; K1/K2 = chamber light (the only write exempt from firmware signature
+  check in cloud mode); pause/speed no longer send rejected commands
+- Bambu speed write path aligned with official SDK payload; per-key debounce so
+  rotate bursts don't cancel out; read-back + honest "not effective" receipt and
+  a diagnosis log; document the Developer-Mode / cloud-verification requirement
+- AGENTS.md: privacy & sensitive-info commit red line (no real IPs/hostnames/
+  serials/entity IDs/room-light maps/job names/credentials in code or commits;
+  synthetic examples + demo-data gallery; hygiene gate + human review of narrative)
+- Gallery re-rendered at 2x with box-average thumbnails (crisp, metadata-free)
+- README: interaction-design section + documentation map; CoC + SUPPORT added
+- Clear pre-existing lint/type debt surfaced by the above (context/nav/ha/host/
+  gen-net/measure/spec/cell/home)
+
 ## 0.1.0 (2026-12-06) — first public release
 
 - Code-first panel framework: scenes / widgets / themes / validator / deploy
