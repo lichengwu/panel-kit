@@ -868,6 +868,31 @@ def _speed_log(key, base, sent, actual):
         pass
 
 
+def _speed_ts_path(key):
+    return os.path.join(os.path.expanduser("~"), ".cache", "panel-kit",
+                        "bambu-speed-%s.ts" % key)
+
+
+def _speed_recent(key, window=0.6):
+    """True if a speed command for this key went out <window ago.
+
+    A knob detent fires several Companion exec events; concurrent execs read
+    the same cache base and cancel out (net zero). Coalesce to one send."""
+    try:
+        return time.time() - os.path.getmtime(_speed_ts_path(key)) < window
+    except OSError:
+        return False
+
+
+def _speed_mark(key):
+    try:
+        os.makedirs(os.path.dirname(_speed_ts_path(key)), exist_ok=True)
+        with open(_speed_ts_path(key), "w") as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+
+
 def cmd_speed(argv):
     """打印速度档。`up` / `down` / 直接给 1–4。
 
@@ -904,6 +929,8 @@ def cmd_speed(argv):
         box = _stat_box()
 
     for key, conf in pairs:
+        if _speed_recent(key):
+            continue
         cur = box.get(key) or {}
         st = cur.get("st") or ""
         # 空闲/完成/失败不发（机器不收 print_speed）。状态读缓存（≤10s 旧），
@@ -928,6 +955,7 @@ def cmd_speed(argv):
                                      "param": lvl, "sequence_id": "1"}}):
             box.setdefault(key, {})["msg"] = "%s连不上" % NAME[key]
             continue
+        _speed_mark(key)
         # 回读确认：print_speed 生效与否只能靠报表。读一次真实 spd_lvl，
         # 不一致就如实回执"未生效"并落诊断日志（基数/发送/回读），
         # 便于定位打印机拒收（如"MQTT 命令校验失败"）。

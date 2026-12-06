@@ -58,6 +58,8 @@ class TestSpeedSequenceId(unittest.TestCase):
         self.mod._save_cache = lambda box, pend: None
         self.mod._speed_now = lambda conf: 3
         self.mod._speed_log = lambda *a: None
+        self.mod._speed_recent = lambda key, window=0.6: False
+        self.mod._speed_mark = lambda key: None
         self.emitted = []
         self.mod._emit = lambda obj: self.emitted.append(obj)
 
