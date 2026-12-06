@@ -456,6 +456,8 @@ def _parse(p):
 
     noz = _num(p.get("nozzle_temper"))
     bed = _num(p.get("bed_temper"))
+    noz_t = _num(p.get("nozzle_target_temper"))
+    bed_t = _num(p.get("bed_target_temper"))
     eta = _eta(remain)
 
     hum = _hum(units, 0)
@@ -508,6 +510,20 @@ def _parse(p):
         "tv": tv,
         #: 第 4 格的注脚：`床 19°`
         "ts": "床 %s°" % (bed if bed is not None else "—"),
+        #: v69 云模式只读富看板：温度实际/目标、剩余+层数、湿度+AMS、告警+WiFi
+        #: 都在脚本拼好（表达式沙箱拼不出带条件分隔符）。
+        "tvt": "%s°/%s°" % (noz if noz is not None else "—",
+                            bed if bed is not None else "—"),
+        "tt": "目标 %s°/%s°" % (noz_t if noz_t is not None else "—",
+                              bed_t if bed_t is not None else "—"),
+        "rem_sub": ("%s 完成" % eta if eta else "") + (
+            " · %s 层" % ("%d/%d" % (lay or 0, tot or 0)) if tot else ""),
+        "hum_v": ("%d%s %s" % (hum, hum_u, _t(_hum_word(hum))))
+                 if hum is not None else "—",
+        "ams_t": "AMS·%d 盘" % len(units),
+        "hms_v": "HMS %d" % hms,
+        "wifi_t": "WiFi %s" % (_num(str(p.get("wifi_signal") or "").replace("dBm", ""))
+                              if p.get("wifi_signal") else "—"),
         "lid": _t({"on": "开", "off": "关", "flashing": "闪"}.get(
             lights.get("chamber_light"), "—")),
         "hum": hum if hum is not None else "—",

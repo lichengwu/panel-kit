@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from panel.scenes.bambu.scene import BAMBU, CMD, RAW        # noqa: E402
 
 #: v64：第一格标签是表达式（机器名·状态词），用 contains 断言。
-LABELS_TAIL = ["剩余", "温湿度", "舱灯"]
+LABELS_TAIL = ["剩余", "温度", "湿度", "告警"]
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -48,6 +48,7 @@ def _cli():
     path = os.path.join(REPO, "scripts", "bambu")
     loader = SourceFileLoader("bambu_cli", path)
     spec = importlib.util.spec_from_loader("bambu_cli", loader)
+    assert spec is not None
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
@@ -74,7 +75,7 @@ def _into(acts) -> str:
 
 class TestLayout(unittest.TestCase):
     def setUp(self):
-        self.slots = _page().cells
+        self.slots = _page().slots()
 
     def test_ten_cells_two_identical_rows(self):
         self.assertEqual(len(self.slots), 10)
@@ -82,22 +83,19 @@ class TestLayout(unittest.TestCase):
             merged = str(row[0].widget.label)
             self.assertIn(name + "·", merged, "合并格标签要点名机器")
             self.assertIn(".sv", merged, "状态词该读 sv（脚本拼好的）")
-            self.assertEqual(str(row[1].widget.label), "速度·%s" % name)
-            self.assertEqual([str(s.widget.label) for s in row[2:]],
-                             LABELS_TAIL, "后三格两行必须一模一样")
+            self.assertEqual([str(s.widget.label) for s in row[1:]],
+                             LABELS_TAIL, "后四格两行必须一模一样")
 
-    def test_temp_and_humidity_share_the_big_line(self):
-        """主值是脚本拼好的 `22° 23%`，不是两个独立的格子。"""
-        temp = self.slots[3].widget
-        self.assertIn("$.p1s.tv", str(temp.value),
-                      "主值该读 tv（喷嘴 + 湿度拼在脚本里）")
-        self.assertIn("$.p1s.ts", str(temp.sub), "注脚该是热床")
-        self.assertIn("$.p2s.tv", str(self.slots[8].widget.value))
+    def test_temperature_reads_actual_and_target(self):
+        """温度格：主值实际 noz/bed、注脚目标，都脚本拼好（只读）。"""
+        temp = self.slots[2].widget
+        self.assertIn("$.p1s.tvt", str(temp.value))
+        self.assertIn("$.p1s.tt", str(temp.sub))
+        self.assertIn("$.p2s.tvt", str(self.slots[7].widget.value))
 
     def test_only_one_temperature_cell_per_row(self):
-        """一个温度格，不再拆喷嘴 / 热床两格。"""
         vals = [str(s.widget.value) for s in self.slots]
-        self.assertEqual(sum("tv" in v for v in vals), 2)
+        self.assertEqual(sum("tvt" in v for v in vals), 2)
         self.assertEqual(sum("noz" in v for v in vals), 0)
 
     def test_merged_cell_is_bar_on_big_and_pv(self):
@@ -112,40 +110,31 @@ class TestLayout(unittest.TestCase):
         self.assertIn("$.p1s.pv", str(merged.bar))
         self.assertIn("$.p2s.big", str(self.slots[5].widget.value))
 
-    def test_speed_cell_reads_spd_t_and_hint(self):
-        """速度格：主值档名、注脚提示语，都从脚本取。"""
-        spd = self.slots[1].widget
-        self.assertIn("$.p1s.spd_t", str(spd.value))
-        self.assertIn("$.p1s.sp_sub", str(spd.sub))
+    def test_merged_unit_is_readonly_speed(self):
+        """速度档并进合并格单位槽（只读），不再单独成格/可按。"""
+        merged = self.slots[0].widget
+        self.assertIn("$.p1s.spd_t", str(merged.unit))
+        self.assertIn("$.p2s.spd_t", str(self.slots[5].widget.unit))
 
     def test_temperature_is_plain_reading_not_a_meter(self):
         """温度不配条：条的满格是构建期常量，而目标是随材料变的。"""
-        temp = self.slots[3].widget
+        temp = self.slots[2].widget
         self.assertFalse(getattr(temp, "mode", "") == "bar")
         self.assertFalse(str(getattr(temp, "bar", "") or "").strip())
 
 
 class TestActions(unittest.TestCase):
     def setUp(self):
-        self.slots = _page().cells
+        self.slots = _page().slots()
         self.actions = _page().actions
 
-    def test_only_speed_and_lamp_cells_are_pressable(self):
-        """能按的只有速度档（2/7 格）和舱灯（5/10 格），其余不可按。
+    def test_no_cell_is_pressable_in_cloud_mode(self):
+        """云模式只读富看板：十格全不可按（写命令除灯外都被签名校验拒）。
 
-        速度格必须是 `speed <side> up`（升档循环）——不是 down、不是
-        直接给档位数字。合并格是读数，挂 down 就是给误触开门。
+        可写的灯在 K1/K2（见 test_knobs_toggle_chamber_light）。
         """
         for i, s in enumerate(self.slots):
-            side = "p1s" if i < 5 else "p2s"
-            if i in (1, 6):
-                self.assertIsNotNone(s.down, "速度格必须能按")
-                self.assertIn("speed %s up" % side, _cmds(s.down))
-            elif i in (4, 9):
-                self.assertIsNotNone(s.down, "舱灯格必须能按")
-                self.assertIn("light %s" % side, _cmds(s.down))
-            else:
-                self.assertIsNone(s.down, "第 %d 格不该能按" % (i + 1))
+            self.assertIsNone(s.down, "第 %d 格不该能按" % (i + 1))
 
     def test_knobs_are_one_per_machine(self):
         """K1 = P1S、K2 = P2S：条屏第一行必须点名，且不再出现 `both`。"""
@@ -153,18 +142,19 @@ class TestActions(unittest.TestCase):
         self.assertIn("P1S", str(self.actions[0].top))
         self.assertIn("P2S", str(self.actions[1].top))
         everything = " ".join(
-            _cmds(a.acts) + " " + _cmds(a.rotate_left) + " " + _cmds(a.rotate_right)
+            _cmds(a.acts)
+            + (" " + _cmds(a.rotate_left) if a.rotate_left else "")
+            + (" " + _cmds(a.rotate_right) if a.rotate_right else "")
             for a in self.actions)
         self.assertNotIn("both", everything,
                          "把两台塞进一颗键正是这一版要修掉的东西")
 
-    def test_press_is_pause_rotate_is_speed(self):
+    def test_knobs_toggle_chamber_light(self):
+        """云模式唯一可写是灯：K1/K2 挂 light <side>，不再挂 pause/speed。"""
         for a, side in zip(self.actions, ("p1s", "p2s")):
-            self.assertIn("pause %s" % side, _cmds(a.acts))
-            self.assertIn("speed %s down" % side, _cmds(a.rotate_left),
-                          "左转该降一档")
-            self.assertIn("speed %s up" % side, _cmds(a.rotate_right),
-                          "右转该升一档")
+            self.assertIn(f"light {side}", _cmds(a.acts))
+            self.assertIsNone(a.rotate_left)
+            self.assertIsNone(a.rotate_right)
 
     def test_strips_do_not_repeat_the_cells(self):
         """K1/K2 条屏里**不许**出现进度/剩余/任务名——那是"跟上面重复"的根。"""
@@ -174,18 +164,16 @@ class TestActions(unittest.TestCase):
                 self.assertNotIn(field, strip, "条屏复述了格子：%s" % field)
 
     def test_big_word_is_what_the_press_will_do(self):
-        """大字是这台"按下去会变成什么"（`pt`），不是"现在是什么"。"""
-        self.assertIn("$.p1s.pt", str(self.actions[0].big))
-        self.assertIn("$.p2s.pt", str(self.actions[1].big))
+        """大字是这台舱灯现在开/关（`lid`），按下去翻转。"""
+        self.assertIn("$.p1s.lid", str(self.actions[0].big))
+        self.assertIn("$.p2s.lid", str(self.actions[1].big))
 
     def test_every_action_writes_back_the_state(self):
         """写命令自己回整份状态：不写回去，屏上就只能等 10 秒轮询。"""
-        things = [self.slots[i].down for i in (1, 4, 6, 9)]
-        for a in self.actions:
-            things += [a.acts, a.rotate_left, a.rotate_right]
+        things = [a.acts for a in self.actions if a.acts is not None]
         for acts in things:
             self.assertIn(RAW, _into(acts), "动作没写回 bambu_raw")
-            self.assertNotIn("%s stat" % CMD, _cmds(acts),
+            self.assertNotIn(f"{CMD} stat", _cmds(acts),
                              "v52 起不该再跟第二条 stat（那是 2.2 秒的来源）")
 
 

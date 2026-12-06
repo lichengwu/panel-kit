@@ -63,16 +63,9 @@ STAMP 与状态指纹（v17）
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
-
-from . import expr as E
-from . import status as status_mod
-from .actions import Acts
-from .control import Control
-from .geometry import Device
-from .pagebook import PageBook
-from .theme import Theme, counterpart
+from typing import Dict, List, Optional  # noqa: UP035
 
 # Layering exception, made explicit: this module turns scene hooks into
 # controls, so it must know the HUD strip and the knob. It is the ONLY kernel
@@ -81,6 +74,13 @@ from .theme import Theme, counterpart
 # Guarded by tests/test_architecture_hygiene.py (only context.py may do this).
 from ..widgets.hud import Hud, adjacent
 from ..widgets.knob import Knob
+from . import expr as E
+from . import status as status_mod
+from .actions import Acts
+from .control import Control
+from .geometry import Device
+from .pagebook import PageBook
+from .theme import Theme, counterpart
 
 #: 仓库根。给 `exec` 当工作目录用——Companion 进程自己的工作目录是 `/`
 #: （LaunchServices 拉起来的），相对路径在那里一律找不到文件。
@@ -88,7 +88,8 @@ REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 #: 首页在控件命名里的"场景名"。它不是真场景（页号簿里没有它），
 #: 但控件 id 需要一个前缀，沿用同名让日志可读。
-from .pagebook import HOME_ID as HOME_SCENE, SETTINGS_ID
+from .pagebook import HOME_ID as HOME_SCENE  # noqa: E402
+from .pagebook import SETTINGS_ID  # noqa: E402
 
 #: 全局变量名。集中在这里，避免各处字符串拼错——这类错不会报错，
 #: 只会让某个格子永远显示默认值。
@@ -135,7 +136,7 @@ SCREENOFF = "python3 scripts/screenoff.py"
 #: Rule: bump STAMP whenever a change alters layer structure, action sets,
 #: page count/order, or constant text baked into expressions.
 #: Current: v68 — SETTINGS page added (HOME+1); HOME K4 press opens it.
-STAMP = "v68"
+STAMP = "v69"  # v69: BAMBU 云模式只读富看板，速度并入首格、K1/K2 改舱灯
 
 
 def ctrl_id(scene: str, fp: str, slot: str) -> str:
@@ -149,7 +150,7 @@ def ctrl_id(scene: str, fp: str, slot: str) -> str:
     这是"连续排页号"（`pagebook.py`）的直接结果——页号只活在 `pages` 表里，
     控件 id 里留一个永远等于 0 的页码只会让日志更难读。
     """
-    return "bank:g.%s.%s.%s.%s" % (STAMP, scene, fp, slot)
+    return "bank:g.{}.{}.{}.{}".format(STAMP, scene, fp, slot)
 
 
 def shared_id(slot: str) -> str:
@@ -164,7 +165,7 @@ def shared_id(slot: str) -> str:
     所以现在 K3 走 `cid(scene, "k3")`，一页一份。这里只保留一条"万一
     有人不传 cid"的退路，别再往里挂会被变量驱动的内容。
     """
-    return "bank:g.%s.shared.%s" % (STAMP, slot)
+    return "bank:g.{}.shared.{}".format(STAMP, slot)
 
 
 def _with_idle(big, label: str):
@@ -180,7 +181,7 @@ def _with_idle(big, label: str):
     靠优先级"恰好算对"的表达式，下一次改中间那段就会反过来。
     """
     if isinstance(big, E.Expr):
-        return E.raw("(%s) || %s" % (big, E.s(label)))
+        return E.raw("({}) || {}".format(big, E.s(label)))
     return big or label
 
 
@@ -188,7 +189,7 @@ class BuildContext:
     """一次构建的全部上下文。不可变的部分在 `__init__` 里定死。"""
 
     def __init__(self, book: PageBook, theme: Theme, device: Device,
-                 scenes: List, status: Optional[status_mod.Status] = None) -> None:
+                 scenes: list, status: status_mod.Status | None = None) -> None:
         self.book = book
         self.theme = theme
         self.device = device
@@ -198,7 +199,7 @@ class BuildContext:
         #: 构建期的状态快照。所有"颜色 / 判词"都从这里取，不再由场景自己
         #: 维护一份阈值表——那样两处会漂。
         self.status = status if status is not None else status_mod.empty()
-        self._shared: Dict[str, Control] = {}
+        self._shared: dict[str, Control] = {}
 
     # --- 命名 ---------------------------------------------------------
 
@@ -297,7 +298,7 @@ class BuildContext:
         会先起一个（读旧库）、再被脚本杀掉重启，多一次黑屏。
         """
         nxt = counterpart(self.theme)
-        return Acts().exec_cmd("./scripts/set-theme.sh %s --detach" % nxt.id,
+        return Acts().exec_cmd("./scripts/set-theme.sh {} --detach".format(nxt.id),
                                cwd=REPO_ROOT, timeout_ms=10000)
 
     # --- 旋钮 ---------------------------------------------------------
@@ -323,8 +324,8 @@ class BuildContext:
         是"只按不转"，行为不变。
         """
         rotary = bool(action.rotate_left or action.rotate_right)
-        knob = Knob("K%d" % (k + 1), action.short)
-        c = Control(self.cid(scene_id, "k%d" % (k + 1)),
+        knob = Knob("K%d" % (k + 1), action.short)  # noqa: UP031
+        c = Control(self.cid(scene_id, "k%d" % (k + 1)),  # noqa: UP031
                     knob.render(self.theme), rotary=rotary,
                     reskin=knob.render)
         if action.acts:
@@ -346,8 +347,8 @@ class BuildContext:
         都在那儿，只有三个有内容会让"第几个是哪颗"失去对应关系。
         条屏上同一行会写「无操作」，按下去没有反应就不算撒谎。
         """
-        knob = Knob("K%d" % (k + 1), "—", active=False)
-        return Control(self.cid(scene_id, "k%d" % (k + 1)),
+        knob = Knob("K%d" % (k + 1), "—", active=False)  # noqa: UP031
+        return Control(self.cid(scene_id, "k%d" % (k + 1)),  # noqa: UP031
                        knob.render(self.theme), reskin=knob.render)
 
     def _bri_now(self) -> E.Expr:
@@ -359,7 +360,7 @@ class BuildContext:
         """
         mode = E.var(V_BRI_MODE)
         return E.raw(
-            "(%s) == 2 ? 0 "
+            "(%s) == 2 ? 0 "  # noqa: UP031
             ": ((%s) == 1 ? (%s) * %d "
             ": ((%s) == 1 ? 0 : %s))"
             % (mode, mode, E.var(V_BRI), BRI_STEP_PCT,
@@ -394,12 +395,12 @@ class BuildContext:
         # clamp 用三元写，因为表达式引擎只暴露了 round/floor/ceil/abs，
         # 没有 Math.min / Math.max（见 expr.py 的 round_ / floor）。
         to_hi = E.raw(
-            "(%s) == 1 ? ((%s) %% %d) + 1 "
+            "(%s) == 1 ? ((%s) %% %d) + 1 "  # noqa: UP031
             ": (floor((%s) / %d) + 1 > %d ? %d : floor((%s) / %d) + 1)"
             % (mode, bri, BRI_MAX, auto, BRI_STEP_PCT, BRI_MAX, BRI_MAX,
                auto, BRI_STEP_PCT))
         to_lo = E.raw(
-            "(%s) == 1 ? (((%s) + %d) %% %d) + 1 "
+            "(%s) == 1 ? (((%s) + %d) %% %d) + 1 "  # noqa: UP031
             ": (floor((%s) / %d) < 1 ? 1 : floor((%s) / %d))"
             % (mode, bri, BRI_MAX - 2, BRI_MAX, auto, BRI_STEP_PCT,
                auto, BRI_STEP_PCT))
@@ -407,20 +408,19 @@ class BuildContext:
         right = (Acts()
                  .set_var(V_BRI, to_hi)
                  .set_var(V_BRI_MODE, 1)
-                 .set_brightness(E.raw("(%s) * %d" % (bri, BRI_STEP_PCT))))
+                 .set_brightness(E.raw("(%s) * %d" % (bri, BRI_STEP_PCT))))  # noqa: UP031
         left = (Acts()
                 .set_var(V_BRI, to_lo)
                 .set_var(V_BRI_MODE, 1)
-                .set_brightness(E.raw("(%s) * %d" % (bri, BRI_STEP_PCT))))
+                .set_brightness(E.raw("(%s) * %d" % (bri, BRI_STEP_PCT))))  # noqa: UP031
 
         next_mode = E.raw(
-            "((%s) + 1) %% 3 == 0 && (%s) == 1 ? 1 : ((%s) + 1) %% 3"
-            % (mode, E.var(V_NIGHT), mode))
+            "(({}) + 1) % 3 == 0 && ({}) == 1 ? 1 : (({}) + 1) % 3".format(mode, E.var(V_NIGHT), mode))
         down = (Acts()
                 .set_var(V_BRI_MODE, next_mode)
                 # 切进手动时把档位对齐到自动亮度；其余情况不动档位。
                 .set_var(V_BRI, E.raw(
-                    "(%s) == 1 ? (round((%s) / %d) < 1 ? 1 : round((%s) / %d)) : (%s)"
+                    "(%s) == 1 ? (round((%s) / %d) < 1 ? 1 : round((%s) / %d)) : (%s)"  # noqa: UP031
                     % (mode, auto, BRI_STEP_PCT, auto, BRI_STEP_PCT, bri)))
                 .set_brightness(self._bri_now())
                 # 息屏顺手关灯（v56）。**排在最后**：屏先黑，灯再灭，
@@ -522,7 +522,7 @@ class BuildContext:
         mode = E.var(V_BRI_MODE)
         # 关屏时亮度是 0，不能沿用 `pct`（它在 mode=2 时会算出自动亮度那个
         # 数）——屏黑着还写 72% 是自相矛盾。
-        pct = E.raw("(%s) == 2 ? 0 "
+        pct = E.raw("(%s) == 2 ? 0 "  # noqa: UP031
                     ": ((%s) == 1 ? (%s) * %d : %s)"
                     % (mode, mode, E.var(V_BRI), BRI_STEP_PCT,
                        E.var(V_BRI_AUTO_PCT)))
@@ -530,17 +530,14 @@ class BuildContext:
             # 自动时把依据（lux）跟在数字后面：同样是 72%，"屋里 318lx"和
             # "屋里 20lx" 是两回事，后者读的人会知道该去看看传感器。
             top=E.raw(
-                "(%s) == 0 && (%s) == 0 "
-                "? concat(%s, '%% · ', %s, 'lx') "
-                ": concat(%s, '%%')"
-                % (mode, E.var(V_NIGHT), pct, E.var(V_LUX), pct)),
+                "({}) == 0 && ({}) == 0 "
+                "? concat({}, '% · ', {}, 'lx') "
+                ": concat({}, '%')".format(mode, E.var(V_NIGHT), pct, E.var(V_LUX), pct)),
             big=E.raw(
-                "(%s) == 0 ? '自动' : ((%s) == 1 ? '手动' : '关屏')"
-                % (mode, mode)),
+                "({}) == 0 ? '自动' : (({}) == 1 ? '手动' : '关屏')".format(mode, mode)),
             bottom=E.raw(
-                "(%s) == 2 ? '按一下唤醒' "
-                ": ((%s) == 1 ? '按一下关屏' : '按一下手动')"
-                % (mode, mode)),
+                "({}) == 2 ? '按一下唤醒' "
+                ": (({}) == 1 ? '按一下关屏' : '按一下手动')".format(mode, mode)),
             # 三档都是两个汉字，同一个字号，换挡时不跳。
             fit="关屏",
             tone="fg",
@@ -580,7 +577,7 @@ class BuildContext:
 
     # --- 整页骨架 -----------------------------------------------------
 
-    def frame(self, screen, controls: Dict[str, Control], scene_id: str,
+    def frame(self, screen, controls: dict[str, Control], scene_id: str,
               actions: Sequence = ()) -> None:
         """给一页铺 4 条条屏 + 4 个旋钮。场景和首页共用这一套。
 
@@ -588,7 +585,7 @@ class BuildContext:
         抄它正下方那颗旋钮的（条屏 176×124，是旋钮面积的三倍，拇指最先
         落在屏上）。多一条动作入口，不引入新语义。
         """
-        knobs: Dict[int, Optional[Control]] = {}
+        knobs: dict[int, Control | None] = {}
         for k in range(4):
             row, col = self.device.knobs.place(k)
             if k == 2:
@@ -606,10 +603,10 @@ class BuildContext:
 
         for k in range(4):
             row, col = self.device.huds.place(k)
-            cid = self.cid(scene_id, "h%d" % (k + 1))
+            cid = self.cid(scene_id, "h%d" % (k + 1))  # noqa: UP031
             hud = self._hud_bri() if k == 2 else self.hud(scene_id, k, actions)
             c = Control(cid, hud.render(self.theme),
-                        notes="HUD%d · %s" % (k + 1, hud.fit or hud.top),
+                        notes="HUD%d · %s" % (k + 1, hud.fit or hud.top),  # noqa: UP031
                         reskin=hud.render)
             knobs_k = knobs.get(k)
             if knobs_k is not None:
@@ -623,7 +620,7 @@ class BuildContext:
 
     # --- 共享控件 -----------------------------------------------------
 
-    def shared_controls(self) -> Dict[str, Control]:
+    def shared_controls(self) -> dict[str, Control]:
         """全站共用的控件：**没有**（v35）。
 
         v13–v34 这里返回 K3 亮度 + 它的条屏，理由是"亮度与页无关，只该有

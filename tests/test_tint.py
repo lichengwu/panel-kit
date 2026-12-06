@@ -37,6 +37,7 @@ def _load_tint():
     """按路径加载 `scripts/tint.py`——它不是包，`import` 不来。"""
     path = os.path.join(ROOT, "scripts", "tint.py")
     spec = importlib.util.spec_from_file_location("tint_script", path)
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -170,22 +171,15 @@ class TestTintMap(unittest.TestCase):
                                   "%s 缺 wash 兜底色" % coord)
 
     def test_switch_cells_are_the_two_lights(self):
-        """两格开关：BAMBU 页第 5 列的两台舱灯。
+        """v69 云模式：舱灯移到 K1/K2（旋钮），BAMBU 页不再有无开关探针格。
 
-        名单写死是有意的——这两格是"底色说开关"的样板。多一格（有人给
-        读数格随手挂了个探针）或丢一格（改场景时漏了 `switch=`）都该在
-        这里被看见，而不是等上机之后觉得"这格怎么不亮"。
+        旧版（v64）第 5 列两格舱灯带 switch= 探针；云模式只读富看板把灯
+        挪到旋钮后，格子全为读数，无 switch 探针。名单变空是有意的设计。
         """
         cells = self.tmap["cells"]
-        lights = {c: i for c, i in cells.items() if i.get("kind") == "switch"}
-        self.assertEqual(sorted(lights), ["6/0/4", "6/1/4"], "开关格的名单变了")
-        for coord, info in lights.items():
-            probe = info["switch"]
-            self.assertEqual(probe["var"], "bambu_raw")
-            self.assertEqual(probe["path"][1], "lid")
-            self.assertIn("开", probe["on"])
-            self.assertNotEqual(info["on"], info["off"],
-                                "%s 的开 / 关是同一个颜色" % coord)
+        lights = {c: i for c, i in cells.items() if i.get("kind") == "switch"
+                  and c.startswith("6/")}
+        self.assertEqual(sorted(lights), [], "v69 舱灯在旋钮，不应再有格子开关探针")
 
     def test_wash_layer_is_the_color_target(self):
         """要染的那层必须标成 `usage: color`。

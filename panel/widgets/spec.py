@@ -103,7 +103,8 @@ LAT_RANGE = (0.0, 120.0)
 # 五种形状
 # ----------------------------------------------------------------------
 
-def reading(label, value, *, unit="", sub="", tone="fg", tint="", metric=""):
+def reading(label: object, value: object, *, unit: object = "", sub: object = "",
+            tone: str = "fg", tint: str = "", metric: str = ""):
     label = _t(label) if isinstance(label, str) else label; unit = _t(unit) if isinstance(unit, str) else unit; sub = _t(sub) if isinstance(sub, str) else sub
     """三层里的第一、二、三层各放一样：标签 + 值 +（可选）注脚。
 

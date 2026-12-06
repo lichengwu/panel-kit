@@ -277,8 +277,8 @@ class Cell:
     """
 
     value: object = ""
-    label: str = ""
-    sub: str = ""
+    label: object = ""
+    sub: object = ""
     #: 主值颜色。只有四个来源，**没有第五种**：`fg` 量、`rx`/`tx` 方向、
     #: `acc` 名字或动词、`warn`/`err` 过线（v31，见 spec.py）。
     tone: str = "fg"

@@ -34,11 +34,15 @@ v13 砍掉了什么，为什么
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any
 
 from .actions import Acts
 from .control import Control, Screen
+
+if TYPE_CHECKING:  # 仅类型：core 不在运行期依赖 widgets
+    from panel.widgets.cell import Cell
 
 
 # ----------------------------------------------------------------------
@@ -86,12 +90,12 @@ class Slot:
     `go=("net", 0)` 比手写一套 set_page 动作短得多，也更不容易写错页号。
     """
 
-    widget: object
-    go: Optional[tuple] = None
-    down: Optional[Acts] = None
+    widget: Any
+    go: tuple | None = None
+    down: Acts | None = None
     notes: str = ""
 
-    def actions(self, ctx, scene) -> Optional[Acts]:
+    def actions(self, ctx, scene) -> Acts | None:
         if self.down is not None:
             return self.down
         if self.go is None:
@@ -131,13 +135,13 @@ class Action:
     bar: tuple = ()
     #: 条的填充色 token。空 = 用 `acc`。
     bar_tone: str = ""
-    acts: Optional[Acts] = None
+    acts: Acts | None = None
     #: 转动旋钮（v52）。空 = 这颗键在这一页只吃按下——K1/K2 原本就是这样，
     #: 因为"一页两件事"时按下就够表达了。打印机页是第一个需要"同一台机器
     #: 两件事"的场景：按 = 暂停（会改变现实，要两道确认），转 = 调档（随时
     #: 可逆，转一格就是一格），一件都不能挪走。
-    rotate_left: Optional[Acts] = None
-    rotate_right: Optional[Acts] = None
+    rotate_left: Acts | None = None
+    rotate_right: Acts | None = None
     #: 松手时做的事（v57）。**只有想区分长短按时才需要它**：Companion 的
     #: 按下与松手是两个独立事件，给了 `release` 就把"什么时候动手"挪到
     #: 松手那一刻——按下只记时刻，松手再算按了多久。
@@ -147,14 +151,14 @@ class Action:
     #:
     #: 现在的使用者只有 K1 桌面灯：`down` 记时刻、`up` 判单击/双击
     #: （N4 固件把两者一起发，所以 `up` 只是个信号点，不携带"按了多久"）。
-    release: Optional[Acts] = None
+    release: Acts | None = None
     #: 条屏按下时**另做**一件事（v57）。空 = 沿用 `acts`（这条是默认，
     #: 也是 `frame()` 一直以来的行为：条屏是放大的旋钮，按它等于按旋钮）。
     #:
     #: 什么时候该分开：`acts` 变成了"只记时刻、什么都不做"（见 `release`），
     #: 而条屏不能跟着变哑——它比旋钮大三倍，是拇指最先落到的地方。
     #: K1 用它让条屏继续"按一下开关"，而旋钮本体负责长短按。
-    hud_acts: Optional[Acts] = None
+    hud_acts: Acts | None = None
 
     def __post_init__(self) -> None:
         if not self.short:
@@ -169,13 +173,13 @@ class PageSpec:
     "这一页叫什么"只会多出一处要和 `Scene.name` 对齐的地方。
     """
 
-    cells: Sequence[Union[Slot, Cell]] = ()
+    cells: Sequence[Slot | Cell] = ()
     #: K1 / K2。少于 2 个时框架会把缺的那颗画成"无操作"。
     actions: Sequence[Action] = ()
     #: 只用于给格子的 note 加前缀（`网络 · 第 3 格`），翻库时好认。
     note: str = ""
 
-    def slots(self) -> List[Slot]:
+    def slots(self) -> list[Slot]:
         return [c if isinstance(c, Slot) else Slot(c) for c in self.cells]
 
 
@@ -183,9 +187,9 @@ class PageSpec:
 class SceneOutput:
     """框架组装完一个场景的产物。"""
 
-    screens: List[Screen] = field(default_factory=list)
-    controls: Dict[str, Control] = field(default_factory=dict)
-    vars: List[VarDecl] = field(default_factory=list)
+    screens: list[Screen] = field(default_factory=list)
+    controls: dict[str, Control] = field(default_factory=dict)
+    vars: list[VarDecl] = field(default_factory=list)
 
 class Scene:
     """主子场景基类。子类实现 `page()`，其余交给框架。"""
@@ -200,20 +204,20 @@ class Scene:
         """这一页的十格内容 + 两颗旋钮。`ctx` 用来取状态色和阈值判词。"""
         raise NotImplementedError
 
-    def vars(self) -> List[VarDecl]:
+    def vars(self) -> list[VarDecl]:
         return []
 
     # --- 给 HOME 的钩子（框架有兜底）---------------------------------
 
-    def home_value(self):
+    def home_value(self) -> object:
         """首页那格的主值：这一套系统现在怎么样。"""
         return "–"
 
-    def home_sub(self):
+    def home_sub(self) -> object:
         """首页那格的副行：最值得说的一个数。"""
         return ""
 
-    def quick_actions(self) -> List[tuple]:
+    def quick_actions(self) -> Sequence[tuple]:
         """首页要给的高频动作：`[(名字, Acts, 副行), ...]`。
 
         为什么放在场景里而不是首页里：这些动作属于 HA（它们是 script 调用），
@@ -222,7 +226,7 @@ class Scene:
         """
         return []
 
-    def knob_actions(self) -> List["Action"]:
+    def knob_actions(self) -> Sequence[Action]:
         """首页要借的两颗旋钮（K1/K2）。
 
         和 `quick_actions` 同一条理由：动作的定义只有一处，首页只是摆位置。
@@ -236,16 +240,16 @@ class Scene:
         """首页领域格的标签（默认用 name）。中文名走 i18n catalog。"""
         return self.name
 
-    def in_sentinel(self):
+    def in_sentinel(self) -> bool:
         """参不参与首页哨兵计数。默认参与；没有"好坏"语义的场景
         （如打印机：在打/空闲不是异常）返回 False。"""
         return True
 
-    def home_knobs(self):
+    def home_knobs(self) -> bool:
         """首页 K1/K2 借不借这颗键的动作。默认不借；HA 覆盖返回 True。"""
         return False
 
-    def home_status_expr(self):
+    def home_status_expr(self) -> tuple | None:
         """首页哨兵读哪个表达式判"这个系统有没有事"。默认 None = 用
         通用约定（`<id>_raw.status != 'OK'`）。字段形状特殊的场景覆盖它。
 
@@ -254,7 +258,7 @@ class Scene:
         """
         return None
 
-    def metrics(self):
+    def metrics(self) -> tuple | list:
         """本场景的指标注册表（Metric 元组）。默认空——不染色的场景不用给。
 
         v65 去场景化：具体门槛属于场景，内核只留分级算法。
@@ -262,7 +266,7 @@ class Scene:
         """
         return ()
 
-    def sources(self):
+    def sources(self) -> dict:
         """本场景的数据源拉取方式：`{"cgi": "/cgi-bin/x.cgi"}` 或
         `{"local": ["/abs/path/script"]}`。默认空。"""
         return {}
@@ -274,7 +278,7 @@ class Scene:
         # "NET · 总览" 只是把同一个词说两遍，而 Companion 的页面列表
         # 因此长出一堆看不出区别的条目。
         screen = Screen(page=page, name=self.name)
-        controls: Dict[str, Control] = {}
+        controls: dict[str, Control] = {}
 
         for idx, slot in enumerate(spec.slots()[:10]):
             row, col = ctx.device.keys.place(idx)

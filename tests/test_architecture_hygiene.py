@@ -188,8 +188,19 @@ class TestKernelWidgetExceptionIsExplicit(unittest.TestCase):
                 continue
             with open(p, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
+            # TYPE_CHECKING 块里的 import 仅类型、不构成运行期依赖，豁免
+            tc_lines = set()
+            for n in ast.walk(tree):
+                if isinstance(n, ast.If) and isinstance(n.test, ast.Name) \
+                        and n.test.id == "TYPE_CHECKING":
+                    for b in ast.walk(n):
+                        ln = getattr(b, "lineno", None)
+                        if ln is not None:
+                            tc_lines.add(ln)
             for n in ast.walk(tree):
                 if isinstance(n, ast.ImportFrom) and n.module and "widgets" in n.module:
+                    if n.lineno in tc_lines:
+                        continue
                     bad.append(f"{name}:{n.lineno} -> {n.module}")
         self.assertEqual(bad, [], "内核模块 import 了 widgets（只允许 context.py）")
 

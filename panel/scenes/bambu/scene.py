@@ -171,45 +171,29 @@ def _ack(side: str, hint) -> E.Expr:
 
 
 def _row(f, side: str, name: str):
-    """一行五格（v64）：**合并 / 速度 / 剩余 / 温湿度 / 舱灯**。
+    """一行五格（v69，云模式只读富看板）：**状态+进度+速度 / 剩余+层数 /
+    温度实际+目标 / 湿度+AMS / 告警+WiFi**。
 
-    v64 之前是 状态/进度/剩余/温湿度/舱灯。用户 2026-12-05：状态和进度
-    合并成一格（有进度 = 打印中 + 百分比，无进度 = 未打印），空出来的
-    位置给速度档——**按一下升一档**，按完主值立刻换档名（写命令回整份
-    状态，和舱灯同一条路）。剩余/温湿度/舱灯不动，信息零丢失。
+    云模式（无开发者模式）下固件签名校验拒掉除灯以外的一切写命令
+    （pause/speed/设温…），所以这一页不再挂调速/暂停按键，改只读富展示；
+    速度档并进首格单位槽（只读）。可写的灯移到 K1/K2（ledctrl 豁免）。
+    见 docs/场景设计-BAMBU.md 第六坑。
 
-    合并格的三件套（sv/big/pv）由脚本拼好：状态词收进标签带
-    （`P1S·打印中`），主值 `85%` + 条；未打印时主值是词、条空着。
-    **条恒在**（E15：条和注脚不能同格，所以这一格没有注脚——任务名
-    只在"未打印"时才有地方放，而那时条是空的……也不行，E15 看的是
-    图层存在不是值。所以任务名不上这一格，要看去 App）。
-
-    速度格挂 `down`（升档循环 静音→标准→运动→狂暴→静音）。空闲时
-    机器不收 print_speed（2026-11-21 实测），脚本侧挡掉并回执状态词，
-    注脚换成「打印中可调」——格子不装作能按。
-
-    舱灯不变：`down` 挂自己身上，误触可逆所以不需要两道确认。
+    合并格三件套（sv/big/pv）由脚本拼好；条恒在（E15：条和注脚不同格）。
+    其余格的"两件事主值+注脚"也在脚本拼好（表达式沙箱拼不出条件分隔符）。
     """
-    lid = _f(side, "lid")
     return [
         Slot(spec.gauge(E.cat(E.s(name + "·"), f("sv")), f("big"),
-                        pct=f("pv"), unit=f("hms_t", empty_ok=True)),
-             notes="%s · 状态+进度合并（标签带状态词，主值百分比或状态）" % name),
-        Slot(spec.action(E.t("速度·%s") % name, f("spd_t"), sub=f("sp_sub")),
-             down=_act("%s speed %s up" % (CMD, side)),
-             notes="%s · 速度档（按一下升一档，循环）" % name),
-        Slot(spec.reading("剩余", f("rem"), sub=f("eta_t", empty_ok=True)),
-             notes="%s · 剩余 + 完成时刻" % name),
-        # 温湿度同一行：`22° 23%`（脚本拼好，带条件的分隔符沙箱写不出来）。
-        # 热床降为注脚——三个数里它唯一"看一眼知道没出事就行"。
-        Slot(spec.reading("温湿度", f("tv"), sub=f("ts")),
-             notes="%s · 喷嘴 + AMS 湿度 / 热床在注脚" % name),
-        Slot(spec.action("舱灯", lid,
-                         sub=E.raw("(%s) == '开' ? '按一下关' : '按一下开'" % lid),
-                         switch=spec.switch(RAW, "%s.lid" % side,
-                                            on=("开", "闪"))),
-             down=_act("%s light %s" % (CMD, side)),
-             notes="%s · 舱灯开关（按一下翻转）" % name),
+                        pct=f("pv"), unit=f("spd_t")),
+             notes=f"{name} · status+progress+speed (read-only) merged"),
+        Slot(spec.reading("剩余", f("rem"), sub=f("rem_sub", empty_ok=True)),
+             notes=f"{name} · remaining + ETA + layer"),
+        Slot(spec.reading("温度", f("tvt"), sub=f("tt")),
+             notes=f"{name} · nozzle/bed actual + target (read-only)"),
+        Slot(spec.reading("湿度", f("hum_v"), sub=f("ams_t")),
+             notes=f"{name} · AMS humidity + dryness + trays"),
+        Slot(spec.reading("告警", f("hms_v"), sub=f("wifi_t")),
+             notes=f"{name} · HMS alerts + WiFi (read-only)"),
     ]
 
 
@@ -270,31 +254,22 @@ class Bambu(Scene):
     # 两颗键：一台一颗
     # ------------------------------------------------------------------
     def _knob(self, side: str, name: str) -> Action:
-        """K1 = P1S，K2 = P2S。**按一下暂停/继续，转一格调速度档。**
+        """K1 = P1S 舱灯，K2 = P2S 舱灯（v69，云模式）。
 
-        为什么不再 `both`：v51 的条屏第一行写「两台 · 在打就停」，用户说
-        "相当于把两台的东西硬放到一起了"。合起来省的是按键次数，费掉的是
-        "我现在动的是哪台"——而那正好是按下之前唯一要想清楚的事。
-
-        大字是这台**按下去会变成什么**（`pt`：暂停 / 继续 / 空闲），不是
-        "这台现在是什么"。空闲时写"空闲"、第三行写"没在打"，一颗按下去
-        什么都不发生的键必须自己说出来。
-
-        转动两档接 `speed <side> up|down`：顺时针变快。转完的回执写在第三行
-        （`已调 P1S运动`），下一轮轮询就清掉——那时大字已经靠 stat 更新了。
+        云模式下固件签名校验只豁免灯（system.ledctrl），其余写命令
+        （pause/speed/设温）都被拒，所以旋钮挂灯开关、不再挂暂停/调速；
+        那些改只读展示（见 _row）。误触可逆，不需要两道确认。
+        见 docs/场景设计-BAMBU.md 第六坑。
         """
-        pt = _f(side, "pt")
+        lid = _f(side, "lid")
         return Action(
-            label="暂停",
-            top="%s · 转调档" % name,
-            big=pt,
+            label="舱灯",
+            top=f"{name} · 舱灯",
+            big=lid,
             bottom=_ack(side, E.raw(
-                "(%s) == '空闲' ? '没在打' : ((%s) == '继续' "
-                "? '按一下继续' : '按一下暂停')" % (pt, pt))),
-            fit="暂停",
-            acts=_act("%s pause %s" % (CMD, side)),
-            rotate_left=_act("%s speed %s down" % (CMD, side)),
-            rotate_right=_act("%s speed %s up" % (CMD, side)),
+                f"({lid}) == '开' ? '按一下关' : '按一下开'")),
+            fit="舱灯",
+            acts=_act(f"{CMD} light {side}"),
         )
 
 

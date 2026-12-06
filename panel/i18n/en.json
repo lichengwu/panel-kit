@@ -291,6 +291,8 @@
  "自动模式下此刻该开多少（0-100，由 scripts/bright 写）": "Auto target now (0-100, written by scripts/bright)",
  "自定义": "Custom",
  "舱灯": "Light",
+ "P1S · 舱灯": "P1S · Light",
+ "P2S · 舱灯": "P2S · Light",
  "舱灯开关（按一下翻转）": "chamber light (toggle)",
  "良": "Fair",
  "虚拟化": "Virtualization",

@@ -57,6 +57,7 @@ from panel.core import status as status_mod
 from panel.core.actions import Acts
 from panel.core.context import HOME_SCENE
 from panel.core.control import Control, Screen
+from panel.core.scene import Scene
 from panel.core.theme import counterpart
 from panel.widgets import spec
 from panel.widgets.cell import Cell        # 只用于类型注解，形状一律走 spec
@@ -115,7 +116,7 @@ def _bad_cond(sys_id: str) -> str:
     return "((%s) != 'OK')" % _sys_status(sys_id)
 
 
-def sentinel(scenes: Dict[str, object], tint: str = "") -> Cell:
+def sentinel(scenes: dict[str, Scene], tint: str = "") -> Cell:
     """第 1 格：现在有没有事。
 
     判据只取**连通性**，不取"灯亮着""门开着"这类状态：状态是事实，
@@ -154,7 +155,7 @@ def sentinel(scenes: Dict[str, object], tint: str = "") -> Cell:
     )
 
 
-def domain(scenes: Dict[str, object], sys_id: str, tint: str = "") -> Cell:
+def domain(scenes: dict[str, Scene], sys_id: str, tint: str = "") -> Cell:
     """第 2–5 格：一个领域现在什么样。
 
     主值是**一句话**，不是一堆数字。首页上"42M"没意义，"正常"才有意义；
