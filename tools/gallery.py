@@ -230,8 +230,13 @@ def main():
     SCENES = importlib.import_module("panel.scenes").SCENES
     render_html = importlib.import_module("panel.preview").render_html
     data = json.load(open(os.path.join(ROOT, "demo-status.json"), encoding="utf-8"))
-    # demo 数据包成 *_raw 变量形状
-    varmap = {k + "_raw": json.dumps(v, ensure_ascii=False) for k, v in data.items()}
+    # demo 数据包成 *_raw 变量形状；标量（net_status / ui_bri_* 等）原样进 varmap
+    varmap = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            varmap[k + "_raw"] = json.dumps(v, ensure_ascii=False)
+        else:
+            varmap[k] = v
     p = assemble(SCENES)
     # 把控件里的表达式求值成静态文本
     for cid, c in p.controls.items():
